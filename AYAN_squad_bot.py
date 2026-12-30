@@ -203,6 +203,62 @@ def build_chat_auth(uid, token, ts, key, iv, region):
     )
 
 
+def _read_varint(buf, i):
+    shift = 0
+    val = 0
+    n = len(buf)
+    while i < n:
+        b = buf[i]
+        i += 1
+        val |= (b & 0x7F) << shift
+        if not (b & 0x80):
+            return val, i
+        shift += 7
+        if shift > 70:
+            raise ValueError("varint too long")
+    raise ValueError("varint truncated")
+
+
+def _proto_top(payload):
+    """فك top-level protobuf fields → {field: value} (varint int / bytes)."""
+    out = {}
+    i, n = 0, len(payload)
+    while i < n:
+        try:
+            key, i = _read_varint(payload, i)
+        except Exception:
+            break
+        fn, wt = key >> 3, key & 7
+        if fn <= 0:
+            break
+        try:
+            if wt == 0:
+                v, i = _read_varint(payload, i)
+            elif wt == 1:
+                if i + 8 > n:
+                    break
+                v = payload[i:i + 8]
+                i += 8
+            elif wt == 2:
+                ln, i = _read_varint(payload, i)
+                if ln < 0 or i + ln > n:
+                    break
+                v = bytes(payload[i:i + ln])
+                i += ln
+            elif wt == 5:
+                if i + 4 > n:
+                    break
+                v = payload[i:i + 4]
+                i += 4
+            else:
+                break
+        except Exception:
+            break
+        if fn not in out:
+            out[fn] = v
+    return out
+
+
 async def keepalive(writer, region, interval):
     ka = bytes.fromhex("02" + _suffix(region))
     try:
@@ -236,12 +292,22 @@ class Account:
         self.retry_at = 0.0
         self.last_used = 0.0
         self.last_error = "not started yet"
+        self.last_prepare_error = ""
+        self.last_prepare_at = 0.0
+        self.last_ready_at = 0.0
+        self.prepare_ok = 0
+        self.prepare_failures = 0
+        self.rx_frames = 0
+        self.last_rx_at = 0.0
+        self.last_packet_types = []
         self.name = uid
         self.bot_uid = None
         self.region = region
         self.key = None
         self.iv = None
         self.writer = None
+        self._rx = None
+        self._boot = None
 
     # ---- login -------------------------------------------------
     async def _login(self):
@@ -267,6 +333,46 @@ class Account:
         return result
 
     # ---- one online session -------------------------------------
+    async def _read_loop(self, reader):
+        """يقرا فريمات السيرفر [type 1B][len 4B BE][payload] ويحطهم في queue."""
+        buf = bytearray()
+        try:
+            while True:
+                data = await reader.read(65536)
+                if not data:
+                    break
+                buf.extend(data)
+                while len(buf) >= 5:
+                    ftype = buf[0]
+                    flen = int.from_bytes(buf[1:5], "big")
+                    if flen > 2_000_000:
+                        buf.clear()
+                        break
+                    if len(buf) < 5 + flen:
+                        break
+                    payload = bytes(buf[5:5 + flen])
+                    del buf[:5 + flen]
+                    self.rx_frames += 1
+                    self.last_rx_at = time.time()
+                    if len(self.last_packet_types) < 24:
+                        self.last_packet_types.append(int(ftype))
+                    if self._boot is not None and (ftype == 0x1d or flen > 1000):
+                        self._boot.set()
+                    if self._rx is not None:
+                        try:
+                            self._rx.put_nowait((ftype, payload))
+                        except asyncio.QueueFull:
+                            try:
+                                self._rx.get_nowait()
+                                self._rx.put_nowait((ftype, payload))
+                            except Exception:
+                                pass
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            if self.online:
+                self.last_error = f"read error: {str(e)[:60]}"
+
     async def _session(self):
         self.last_error = "logging in..."
         result = await self._login()
@@ -284,6 +390,8 @@ class Account:
 
         chat_task = None
         ka_task = None
+        reader_task = None
+        writer = None
         try:
             # chat server (kept connected like the normal bot; failure is not fatal)
             try:
@@ -298,24 +406,46 @@ class Account:
             writer.write(build_online_auth(self.bot_uid, result["token"], ts, self.key, self.iv, self.region))
             await writer.drain()
             self.writer = writer
-            ka_task = asyncio.create_task(keepalive(writer, self.region, 3.0))
+            self._rx = asyncio.Queue(maxsize=2000)
+            self._boot = asyncio.Event()
+            self.rx_frames = 0
+            self.last_rx_at = time.time()
+            self.last_packet_types = []
+            reader_task = asyncio.create_task(self._read_loop(reader))
+            ka_task = asyncio.create_task(keepalive(writer, self.region, 3.3))
+            # نستنى أول config push من السيرفر قبل ما نعتبرو الحساب واجد (باش OpEnSq ما يروحش بكري)
+            try:
+                await asyncio.wait_for(self._boot.wait(), timeout=3.0)
+            except asyncio.TimeoutError:
+                log(self.cfg_uid, "boot: no config push within 3s (continuing)")
+            if reader_task.done():
+                raise RuntimeError("game server closed the connection")
             self.state = "idle"
             self.online = True
             self.last_error = ""
-            log(self.cfg_uid, f"ONLINE  uid={self.bot_uid} name={self.name} region={self.region}")
-
-            while True:                      # just keep reading so the connection stays healthy
-                data = await reader.read(9999)
-                if not data:
-                    self.last_error = "game server closed the connection"
-                    break
+            self.last_prepare_error = ""
+            log(self.cfg_uid, f"ONLINE  uid={self.bot_uid} name={self.name} region={self.region} "
+                              f"(boot_frames={len(self.last_packet_types)} rx={self.rx_frames})")
+            await reader_task
+            self.last_error = "game server closed the connection"
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            self.last_error = f"session error: {str(e)[:70]}"
         finally:
             self.online = False
             self.state = "idle"
             self.writer = None
-            for t in (ka_task, chat_task):
+            self._rx = None
+            self._boot = None
+            for t in (ka_task, reader_task, chat_task):
                 if t:
                     t.cancel()
+            if writer is not None:
+                try:
+                    writer.close()
+                except Exception:
+                    pass
             log(self.cfg_uid, "OFFLINE (will reconnect)")
 
     async def _hold_chat(self, ip, port, auth):
@@ -349,6 +479,39 @@ class Account:
                 log(self.cfg_uid, f"error: {e}")
             await asyncio.sleep(8)
 
+    def _drain_rx(self):
+        if self._rx is None:
+            return
+        while True:
+            try:
+                self._rx.get_nowait()
+            except Exception:
+                break
+
+    async def _wait_frame(self, pred, timeout):
+        """يستنى فريم من queue يطابق pred(ftype, payload) حتى timeout."""
+        deadline = time.time() + max(0.0, float(timeout))
+        while True:
+            remain = deadline - time.time()
+            if remain <= 0:
+                return None
+            if self._rx is None:
+                if not self.online and self.writer is None:
+                    return None
+                await asyncio.sleep(min(0.05, remain))
+                continue
+            try:
+                ft, pl = await asyncio.wait_for(self._rx.get(), timeout=min(0.25, remain))
+            except asyncio.TimeoutError:
+                if not self.online and self.writer is None:
+                    return None
+                continue
+            try:
+                if pred(ft, pl):
+                    return ft, pl
+            except Exception:
+                continue
+
     # ---- the 5 player squad -----------------------------------
     async def _send(self, pkt):
         if not pkt or not self.writer:
@@ -357,24 +520,72 @@ class Account:
         await self.writer.drain()
 
     async def _prepare(self, step):
-        """Open a squad and set it to 5 players, then wait there until an invite is needed."""
-        await self._send(await OpEnSq_new(self.key, self.iv, self.region))
-        await asyncio.sleep(step)
-        await self._send(await cHSq_new(5, int(self.bot_uid), self.key, self.iv, self.region))
-        await asyncio.sleep(step)
+        """Open a squad (مع تأكيد رد السيرفر) ثم حوّلو لـ5 لاعبين قبل ما نعلنو ready."""
+        step = float(step or 1.2)
+        self.last_prepare_at = time.time()
+        if not (self.online and self.writer):
+            raise RuntimeError("account went offline")
+        my_uid = int(self.bot_uid)
+
+        def _is_open(ft, pl):
+            if ft != 0x05:
+                return False
+            top = _proto_top(pl)
+            return top.get(1) == my_uid and top.get(4) == 1
+
+        opened = False
+        for attempt in range(3):
+            if not (self.online and self.writer):
+                raise RuntimeError("account went offline")
+            if attempt > 0:
+                # خرج من أي سكواد قديم/معلّق قبل إعادة المحاولة
+                try:
+                    await self._send(await ExiT(my_uid, self.key, self.iv))
+                except Exception:
+                    pass
+                await asyncio.sleep(0.9)
+                if not (self.online and self.writer):
+                    raise RuntimeError("account went offline")
+            self._drain_rx()
+            await self._send(await OpEnSq_new(self.key, self.iv, self.region))
+            got = await self._wait_frame(_is_open, timeout=max(3.0, step * 2.0))
+            if got is not None:
+                opened = True
+                break
+            await asyncio.sleep(0.6)
+        if not opened:
+            self.prepare_failures += 1
+            self.last_prepare_error = "squad create failed: no server confirmation (OpEnSq)"
+            self.state = "idle"
+            self.retry_at = time.time() + 4
+            raise RuntimeError(self.last_prepare_error)
+
+        # السكواد راه موجود → نحوّلوه لـ5 لاعبين (مع انتظار رد السيرفر)
+        self._drain_rx()
+        await self._send(await cHSq_new(5, my_uid, self.key, self.iv, self.region))
+        await self._wait_frame(
+            lambda ft, pl: ft == 0x05 and _proto_top(pl).get(1) == my_uid
+            and _proto_top(pl).get(4) in (1, 18),
+            timeout=max(1.5, step * 1.3))
         if not (self.online and self.writer):
             raise RuntimeError("account went offline")
         self.state = "ready"
         self.ready_at = time.time()
+        self.last_ready_at = self.ready_at
+        self.last_prepare_error = ""
+        self.prepare_ok += 1
+        log(self.cfg_uid, f"SQUAD ready uid={my_uid} (verified open)")
 
     async def send_invite(self, target_uid, tries=1):
         """Squad is already waiting -> invite (instant), then leave. The pool sets state=busy before calling."""
+        if not (self.online and self.writer):
+            raise RuntimeError("account went offline")
         for i in range(tries):
             await self._send(await SEnd_InV_new(5, target_uid, self.key, self.iv, self.region))
             await asyncio.sleep(0.8 if i == tries - 1 else 1.0)
         # bot leaves -> the invited player becomes captain
-        await self._send(await ExiT(None, self.key, self.iv))
-        await asyncio.sleep(0.3)
+        await self._send(await ExiT(int(self.bot_uid), self.key, self.iv))
+        await asyncio.sleep(0.7)
 
 
 # ═══════════════════════════════════════════════════════════════
@@ -404,11 +615,23 @@ class Pool:
         return sum(1 for a in self.accounts if a.online and a.state == "preparing")
 
     def error_summary(self):
-        """{reason: how many NOT-online accounts have it}"""
+        """{reason: how many accounts have it} — offline errors + online accounts failing to build squads."""
         out = {}
         for a in self.accounts:
             if not a.online:
-                out[a.last_error or "unknown"] = out.get(a.last_error or "unknown", 0) + 1
+                key = a.last_error or "unknown"
+                out[key] = out.get(key, 0) + 1
+            elif a.state == "idle" and getattr(a, "last_prepare_error", ""):
+                key = a.last_prepare_error[:90]
+                out[key] = out.get(key, 0) + 1
+        return out
+
+    def prepare_error_summary(self):
+        out = {}
+        for a in self.accounts:
+            if a.online and a.state == "idle" and getattr(a, "last_prepare_error", ""):
+                key = a.last_prepare_error[:90]
+                out[key] = out.get(key, 0) + 1
         return out
 
     # ---- the line ----
@@ -423,7 +646,10 @@ class Pool:
     async def _prep(self, acc, refresh=False):
         try:
             if refresh:
-                await acc._send(await ExiT(None, acc.key, acc.iv))
+                try:
+                    await acc._send(await ExiT(int(acc.bot_uid or 0), acc.key, acc.iv))
+                except Exception:
+                    pass
                 await asyncio.sleep(1.0)
             await acc._prepare(self.step)
         except Exception as e:
