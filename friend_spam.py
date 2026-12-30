@@ -161,26 +161,44 @@ class FriendSpamEngine:
 
     # ── per-account bookkeeping ──────────────────────────────────
     def _set_error(self, uid, text):
-        self.last_errors[uid] = str(text)[:120]
+        clean = " ".join(str(text or "").split())[:110]
+        if clean:
+            self.last_errors[uid] = clean
 
     def _clear_error(self, uid):
         self.last_errors.pop(uid, None)
         self.last_ok_at[uid] = time.time()
 
+    def error_summary(self, limit=10):
+        """أكثر أسباب الفشل تكراراً حالياً: {reason: accounts_count}."""
+        counts = {}
+        for txt in self.last_errors.values():
+            key = " ".join(str(txt or "").split())[:90]
+            if key:
+                counts[key] = counts.get(key, 0) + 1
+        items = sorted(counts.items(), key=lambda kv: -kv[1])
+        return dict(items[:max(1, int(limit or 10))])
+
     # ── one account ──────────────────────────────────────────────
     async def _send_one(self, session, sem, uid, target, stats):
+        errs = stats.setdefault("errors", {})
+
+        def fail(msg):
+            stats["failed"] += 1
+            self._set_error(uid, msg)
+            clean = " ".join(str(msg or "").split())[:90] or "unknown error"
+            errs[clean] = errs.get(clean, 0) + 1
+
         async with sem:
             try:
                 cool = float(self._cooldown_until.get(uid) or 0.0)
                 if cool > time.time():
-                    stats["failed"] += 1
-                    self._set_error(uid, f"cooldown {int(cool - time.time()) + 1}s (too frequent)")
+                    fail(f"cooldown {int(cool - time.time()) + 1}s (too frequent)")
                     return
                 for attempt in (0, 1):
                     tok = await self._get_token(session, uid)
                     if not tok:
-                        stats["failed"] += 1
-                        self._set_error(uid, "login failed")
+                        fail("login failed")
                         return
                     ok, code, txt = await proto.send_friend_request(session, target, tok)
                     if ok:
@@ -195,8 +213,7 @@ class FriendSpamEngine:
                         # server-side rate limit for this sender: pause it
                         if self.account_cooldown > 0:
                             self._cooldown_until[uid] = time.time() + self.account_cooldown
-                        stats["failed"] += 1
-                        self._set_error(uid, f"too frequent -> cooldown {int(self.account_cooldown)}s")
+                        fail(f"too frequent -> cooldown {int(self.account_cooldown)}s")
                         return
                     auth_err = ("TOKEN" in txt) or ("UNAUTH" in txt) or (code == 401)
                     if auth_err and attempt == 0:
@@ -204,19 +221,18 @@ class FriendSpamEngine:
                         self.tokens.pop(uid, None)
                         self._tokens_dirty = True
                         continue
-                    stats["failed"] += 1
-                    self._set_error(uid, f"HTTP {code}: {txt[:70]}")
+                    first_line = " ".join(str(txt or "").split())
+                    fail(f"HTTP {code}: {first_line[:70]}" if first_line else f"HTTP {code}")
                     return
             except asyncio.CancelledError:
                 raise
             except Exception as e:
-                stats["failed"] += 1
-                self._set_error(uid, f"error: {str(e)[:70]}")
+                fail(f"error: {str(e)[:70]}")
 
     # ── one full cycle over all accounts ─────────────────────────
     async def run_once(self, target, uids=None):
         target = str(target).strip()
-        base = {"success": 0, "already": 0, "failed": 0}
+        base = {"success": 0, "already": 0, "failed": 0, "errors": {}, "skipped_cooldown": 0}
         if not target.isdigit():
             return {**base, "total": 0, "error": "invalid target uid"}
         if uids is None:
@@ -224,7 +240,13 @@ class FriendSpamEngine:
         uids = [str(u) for u in uids if str(u) in self.creds]
         if not uids:
             return {**base, "total": 0, "error": "no accounts configured"}
-        stats = {"success": 0, "already": 0, "failed": 0}
+        now = time.time()
+        ready = [u for u in uids if float(self._cooldown_until.get(u) or 0.0) <= now]
+        cooling = len(uids) - len(ready)
+        if not ready:
+            return {**base, "total": 0, "skipped_cooldown": cooling}
+        uids = ready
+        stats = {"success": 0, "already": 0, "failed": 0, "errors": {}}
         conn = aiohttp.TCPConnector(limit=0, limit_per_host=0, ssl=proto.make_ssl(),
                                     ttl_dns_cache=300)
         timeout = aiohttp.ClientTimeout(total=18, connect=8)
@@ -236,6 +258,7 @@ class FriendSpamEngine:
         if self._tokens_dirty:
             self._save_tokens()
         stats["total"] = len(uids)
+        stats["skipped_cooldown"] = cooling
         return stats
 
     # ── jobs (looping cycles for a duration) ─────────────────────
@@ -252,7 +275,7 @@ class FriendSpamEngine:
         return {k: j.get(k) for k in (
             "job_id", "target", "duration", "delay", "running", "cycles",
             "success", "already", "failed", "started_at", "ends_at",
-            "finished_at", "last_cycle", "error")}
+            "finished_at", "last_cycle", "last_errors", "error")}
 
     def get_job(self, job_id):
         return self.jobs.get(str(job_id))
@@ -282,7 +305,7 @@ class FriendSpamEngine:
             "duration": float(duration), "delay": max(0.0, float(delay)),
             "running": True, "cycles": 0, "success": 0, "already": 0, "failed": 0,
             "started_at": now, "ends_at": now + float(duration),
-            "finished_at": None, "last_cycle": None, "error": None,
+            "finished_at": None, "last_cycle": None, "last_errors": {}, "error": None,
             "_stop": asyncio.Event(), "_task": None,
         }
         self.jobs[jid] = job
@@ -304,7 +327,29 @@ class FriendSpamEngine:
                 job["cycles"] += 1
                 for k in ("success", "already", "failed"):
                     job[k] += int(res.get(k) or 0)
-                job["last_cycle"] = {k: res.get(k) for k in ("success", "already", "failed", "total")}
+                errs = res.get("errors") or {}
+                top_errs = dict(sorted(errs.items(), key=lambda kv: -kv[1])[:5])
+                job["last_errors"] = top_errs
+                job["last_cycle"] = {
+                    "success": res.get("success", 0), "already": res.get("already", 0),
+                    "failed": res.get("failed", 0), "total": res.get("total", 0),
+                    "skipped_cooldown": res.get("skipped_cooldown", 0),
+                    "errors": top_errs,
+                }
+                # وقف ذكي: إذا الهدف عامر بطلبات الصداقة (BR_FRIEND_GUEST_MAX_REQUEST)
+                # ولا كل الحسابات راهم صيفطو/مستنيين، ما نضيّعوش الدورات.
+                succ = int(res.get("success") or 0)
+                already = int(res.get("already") or 0)
+                fail_n = int(res.get("failed") or 0)
+                if succ == 0 and already == 0 and fail_n > 0:
+                    maxed = sum(v for k, v in errs.items() if "BR_FRIEND_GUEST_MAX_REQUEST" in k)
+                    if maxed >= max(1, int(fail_n * 0.7)):
+                        job["error"] = ("target_max_requests: BR_FRIEND_GUEST_MAX_REQUEST "
+                                        "(target reached max pending friend requests)")
+                        break
+                if succ == 0 and already > 0 and fail_n == 0:
+                    job["error"] = "all_accounts_already_sent (no new accounts can send)"
+                    break
                 # wait delay / remaining duration, interruptible by stop
                 remaining = job["ends_at"] - time.time()
                 wait = min(max(job.get("delay") or 0.0, 0.0), max(0.0, remaining))
@@ -366,4 +411,6 @@ class FriendSpamEngine:
             "logins_ok": self.logins_ok,
             "logins_failed": self.logins_failed,
             "active_jobs": len(self.find_active()),
+            "errors": self.error_summary(5),
+            "cooldown_accounts": sum(1 for t in self._cooldown_until.values() if t > time.time()),
         }
