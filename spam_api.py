@@ -413,6 +413,9 @@ class SpamService:
         if self.pool is None:
             return {"enabled": False, "reason": "invite engine disabled or no accounts"}
         on, busy, total = self.pool.counts()
+        errs = {}
+        for k, v in self.pool.error_summary().items():
+            errs[k] = errs.get(k, 0) + int(v or 0)
         return {
             "enabled": True,
             "online": on,
@@ -420,7 +423,7 @@ class SpamService:
             "preparing": self.pool.preparing_count(),
             "busy": busy,
             "total": total,
-            "errors": dict(list(self.pool.error_summary().items())[:15]),
+            "errors": dict(list(errs.items())[:15]),
         }
 
     def _active_invite_jobs(self):
