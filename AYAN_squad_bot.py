@@ -300,6 +300,7 @@ class Account:
         self.rx_frames = 0
         self.last_rx_at = 0.0
         self.last_packet_types = []
+        self.last_packet_meta = []
         self.name = uid
         self.bot_uid = None
         self.region = region
@@ -356,6 +357,8 @@ class Account:
                     self.last_rx_at = time.time()
                     if len(self.last_packet_types) < 24:
                         self.last_packet_types.append(int(ftype))
+                    if len(self.last_packet_meta) < 12:
+                        self.last_packet_meta.append(f"{ftype:#04x}:{flen}")
                     if self._boot is not None and (ftype == 0x1d or flen > 1000):
                         self._boot.set()
                     if self._rx is not None:
@@ -411,6 +414,7 @@ class Account:
             self.rx_frames = 0
             self.last_rx_at = time.time()
             self.last_packet_types = []
+            self.last_packet_meta = []
             reader_task = asyncio.create_task(self._read_loop(reader))
             ka_task = asyncio.create_task(keepalive(writer, self.region, 3.3))
             # نستنى أول config push من السيرفر قبل ما نعتبرو الحساب واجد (باش OpEnSq ما يروحش بكري)
@@ -425,7 +429,8 @@ class Account:
             self.last_error = ""
             self.last_prepare_error = ""
             log(self.cfg_uid, f"ONLINE  uid={self.bot_uid} name={self.name} region={self.region} "
-                              f"(boot_frames={len(self.last_packet_types)} rx={self.rx_frames})")
+                              f"(boot_frames={len(self.last_packet_types)} rx={self.rx_frames} "
+                              f"meta={self.last_packet_meta})")
             await reader_task
             self.last_error = "game server closed the connection"
         except asyncio.CancelledError:
@@ -488,7 +493,7 @@ class Account:
             except Exception:
                 break
 
-    async def _wait_frame(self, pred, timeout):
+    async def _wait_frame(self, pred, timeout, seen=None):
         """يستنى فريم من queue يطابق pred(ftype, payload) حتى timeout."""
         deadline = time.time() + max(0.0, float(timeout))
         while True:
@@ -506,6 +511,15 @@ class Account:
                 if not self.online and self.writer is None:
                     return None
                 continue
+            if seen is not None and len(seen) < 16:
+                try:
+                    if ft == 0x05:
+                        tp = _proto_top(pl)
+                        seen.append(f"05:{len(pl)}:{ {k: (v if isinstance(v, int) else 'b' + str(len(v))) for k, v in tp.items()} }")
+                    else:
+                        seen.append(f"{ft:#04x}:{len(pl)}")
+                except Exception:
+                    seen.append(f"{ft:#04x}:{len(pl)}")
             try:
                 if pred(ft, pl):
                     return ft, pl
@@ -547,11 +561,15 @@ class Account:
                 if not (self.online and self.writer):
                     raise RuntimeError("account went offline")
             self._drain_rx()
+            seen = []
             await self._send(await OpEnSq_new(self.key, self.iv, self.region))
-            got = await self._wait_frame(_is_open, timeout=max(3.0, step * 2.0))
+            got = await self._wait_frame(_is_open, timeout=max(3.0, step * 2.0), seen=seen)
             if got is not None:
                 opened = True
                 break
+            if self.prepare_failures < 2:
+                log(self.cfg_uid, f"OpEnSq attempt {attempt + 1} no open: seen={seen} "
+                                  f"rx={self.rx_frames} last_rx_age={time.time() - (self.last_rx_at or 0):.1f}s")
             await asyncio.sleep(0.6)
         if not opened:
             self.prepare_failures += 1
