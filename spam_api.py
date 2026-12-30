@@ -1,0 +1,927 @@
+"""MASJON SPAM API
+=================
+Unified HTTP API (aiohttp) for the two Free Fire "spam" tools:
+
+  1) Friend-request spam  (adapted from COOONT1 sp.py)
+        POST /api/friend/start      {"uid": "...", "duration": 60, "delay": 1}
+        POST /api/friend/stop       {"job_id": "..."} | {"target": "..."} | {}
+        GET  /api/friend/stats/<id> | /api/friend/jobs
+        POST /api/friend/once       {"uid": "..."}
+     + compatibility aliases: /api/spam/start, /api/spam/stop/<id>,
+       /api/spam/stats/<id>, /api/spam/all, /api/spam/once
+
+  2) Squad invite spam    (adapted from AYAN squad bot / worker)
+        POST /api/invite/start      {"uid": "...", "duration": 60, "interval": 1}
+        POST /api/invite/stop       {"job_id": "..."} | {"target": "..."} | {}
+        GET  /api/invite/stats/<id> | /api/invite/jobs | /api/invite/pool
+        POST /api/invite/one        {"uid": "...", "tries": 1, "wait": 3}
+     + AYAN worker compatibility: GET /status, GET/POST /invite
+
+  Common:
+        GET  /                      (public service banner)
+        GET  /health                (public health check)
+        GET  /api/status            (full status)
+        GET  /api/accounts          (account counts only)
+
+Authentication (everything except / and /health):
+    header  X-API-Key: <secret>   (or X-Secret: <secret>, or Authorization: Bearer <secret>)
+
+Run:  python spam_api.py
+Config: spam_config.json (or env PORT / API_SECRET / ACCOUNTS_JSON / ...)
+"""
+
+import asyncio
+import hmac
+import json
+import os
+import secrets
+import sys
+import time
+import traceback
+
+# Windows consoles / redirected files are often cp1252 and choke on the emoji
+# printed by the AYAN logger.  Force UTF-8 before importing the AYAN modules.
+try:
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+except Exception:
+    pass
+
+# Make local imports work no matter the current working directory.
+HERE = os.path.dirname(os.path.abspath(__file__))
+if HERE not in sys.path:
+    sys.path.insert(0, HERE)
+
+# Local Windows setups often carry a system proxy env that breaks direct game HTTP.
+if os.environ.get("KEEP_PROXY_ENV", "") != "1":
+    for _k in list(os.environ):
+        if _k.upper() in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"):
+            os.environ.pop(_k, None)
+
+from aiohttp import web  # noqa: E402
+
+import AYAN_squad_bot as B  # noqa: E402
+from friend_spam import FriendSpamEngine, jwt_exp  # noqa: E402
+
+SERVICE_NAME = "MASJON SPAM API"
+VERSION = "1.0"
+CONFIG_FILE = os.path.join(HERE, "spam_config.json")
+
+DEFAULT_CONFIG = {
+    "api_secret": "",
+    "host": "0.0.0.0",
+    "port": 8080,
+    "accounts_file": "accounts.json",
+    "data_dir": "data",
+    "friend": {
+        "enabled": True,
+        "max_accounts": 0,
+        "concurrency": 30,
+        "delay": 1.0,
+        "duration": 60,
+        "token_refresh_margin": 1800,
+        "account_cooldown": 20.0,
+    },
+    "invite": {
+        "enabled": True,
+        "max_accounts": 0,
+        "window": 10,
+        "step": 1.2,
+        "login_parallel": 4,
+        "login_stagger": 0.4,
+        "session_refresh_seconds": 25200,
+        "duration": 60,
+        "interval": 1.0,
+        "queue_timeout": 3.0,
+        "login_mode": "auto",
+    },
+}
+
+_LOG_FILE = None
+
+
+def _log(msg, level="INFO"):
+    line = f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] [{level}] {msg}"
+    try:
+        print(line, flush=True)
+    except Exception:
+        pass
+    global _LOG_FILE
+    if _LOG_FILE:
+        try:
+            with open(_LOG_FILE, "a", encoding="utf-8") as f:
+                f.write(line + "\n")
+        except Exception:
+            pass
+
+
+def _env_bool(name, default):
+    v = os.environ.get(name)
+    if v is None:
+        return default
+    return str(v).strip().lower() not in ("0", "false", "no", "off", "")
+
+
+def _env_int(name, default):
+    v = os.environ.get(name)
+    if v is None or str(v).strip() == "":
+        return default
+    try:
+        return int(float(v))
+    except Exception:
+        return default
+
+
+def _env_float(name, default):
+    v = os.environ.get(name)
+    if v is None or str(v).strip() == "":
+        return default
+    try:
+        return float(v)
+    except Exception:
+        return default
+
+
+def load_config():
+    cfg = json.loads(json.dumps(DEFAULT_CONFIG))  # deep copy
+    try:
+        with open(CONFIG_FILE, "r", encoding="utf-8") as f:
+            user = json.load(f)
+        for k, v in user.items():
+            if isinstance(v, dict) and isinstance(cfg.get(k), dict):
+                cfg[k].update(v)
+            else:
+                cfg[k] = v
+    except FileNotFoundError:
+        pass
+    except Exception as e:
+        _log(f"config load error: {e!r}", "WARN")
+
+    # ---- environment overrides (hosting friendly) ----
+    if os.environ.get("API_SECRET") or os.environ.get("SPAM_API_KEY"):
+        cfg["api_secret"] = (os.environ.get("API_SECRET") or os.environ.get("SPAM_API_KEY")).strip()
+    if os.environ.get("PORT"):
+        cfg["port"] = _env_int("PORT", cfg["port"])
+    if os.environ.get("HOST"):
+        cfg["host"] = os.environ["HOST"].strip()
+    if os.environ.get("ACCOUNTS_FILE"):
+        cfg["accounts_file"] = os.environ["ACCOUNTS_FILE"].strip()
+    if os.environ.get("DATA_DIR"):
+        cfg["data_dir"] = os.environ["DATA_DIR"].strip()
+    if os.environ.get("LOG_FILE"):
+        cfg["log_file"] = os.environ["LOG_FILE"].strip()
+
+    f = cfg["friend"]
+    f["enabled"] = _env_bool("FRIEND_ENABLED", bool(f.get("enabled", True)))
+    f["max_accounts"] = _env_int("FRIEND_MAX_ACCOUNTS", int(f.get("max_accounts") or 0))
+    f["concurrency"] = _env_int("FRIEND_CONCURRENCY", int(f.get("concurrency") or 30))
+    f["delay"] = _env_float("FRIEND_DELAY", float(f.get("delay") or 1.0))
+    f["duration"] = _env_float("FRIEND_DURATION", float(f.get("duration") or 60))
+    f["account_cooldown"] = _env_float("FRIEND_ACCOUNT_COOLDOWN", float(f.get("account_cooldown") or 20.0))
+
+    i = cfg["invite"]
+    i["enabled"] = _env_bool("INVITE_ENABLED", bool(i.get("enabled", True)))
+    i["max_accounts"] = _env_int("INVITE_MAX_ACCOUNTS", int(i.get("max_accounts") or 0))
+    i["window"] = _env_int("INVITE_WINDOW", int(i.get("window") or 10))
+    i["step"] = _env_float("INVITE_STEP", float(i.get("step") or 1.2))
+    i["login_parallel"] = _env_int("INVITE_LOGIN_PARALLEL", int(i.get("login_parallel") or 4))
+    i["login_stagger"] = _env_float("INVITE_LOGIN_STAGGER", float(i.get("login_stagger") or 0.4))
+    i["session_refresh_seconds"] = _env_int("INVITE_SESSION_REFRESH", int(i.get("session_refresh_seconds") or 25200))
+    i["duration"] = _env_float("INVITE_DURATION", float(i.get("duration") or 60))
+    i["interval"] = _env_float("INVITE_INTERVAL", float(i.get("interval") or 1.0))
+    i["queue_timeout"] = _env_float("INVITE_QUEUE_TIMEOUT", float(i.get("queue_timeout") or 3.0))
+
+    if not cfg.get("api_secret"):
+        # no secret configured: create one and save it (dev convenience)
+        cfg["api_secret"] = "masjon_" + secrets.token_urlsafe(18)
+        try:
+            save_cfg = {"api_secret": cfg["api_secret"]}
+            with open(CONFIG_FILE, "w", encoding="utf-8") as fh:
+                json.dump(save_cfg, fh, ensure_ascii=False, indent=2)
+            _log(f"generated api_secret and saved to {CONFIG_FILE}")
+        except Exception as e:
+            _log(f"could not save generated api_secret: {e!r}", "WARN")
+    return cfg
+
+
+def _resolve(path_value):
+    p = str(path_value or "").strip()
+    if not p:
+        return HERE
+    if os.path.isabs(p):
+        return p
+    return os.path.join(HERE, p)
+
+
+def load_accounts(paths):
+    """Load accounts from JSON files (list of {uid,pass} or {uid: pass}) + env ACCOUNTS_JSON."""
+    if not os.environ.get("ACCOUNTS_JSON") and os.environ.get("ACCOUNTS_B64"):
+        try:
+            import base64 as _b64, gzip as _gz
+            os.environ["ACCOUNTS_JSON"] = _gz.decompress(_b64.b64decode(os.environ["ACCOUNTS_B64"])).decode("utf-8")
+            _log("accounts loaded from ACCOUNTS_B64")
+        except Exception as e:
+            _log(f"ACCOUNTS_B64 invalid: {e!r}", "WARN")
+    raw = []
+    for path in paths:
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except FileNotFoundError:
+            continue
+        except Exception as e:
+            _log(f"accounts load error {path}: {e!r}", "WARN")
+            continue
+        items = _normalize_account_list(data)
+        raw.extend(items)
+    env_raw = os.environ.get("ACCOUNTS_JSON", "").strip()
+    if env_raw:
+        try:
+            data = json.loads(env_raw)
+            raw = _normalize_account_list(data) + raw   # env accounts first
+        except Exception as e:
+            _log(f"ACCOUNTS_JSON invalid: {e!r}", "WARN")
+    out, seen = [], set()
+    for it in raw:
+        uid = str(it.get("uid") or "").strip()
+        pw = str(it.get("pass") or it.get("password") or "").strip()
+        if not uid or not pw or uid in seen:
+            continue
+        if uid.upper().startswith("PASTE") or pw.upper().startswith("PASTE"):
+            continue
+        seen.add(uid)
+        region = str(it.get("region") or "ME").strip().upper() or "ME"
+        out.append({"uid": uid, "pass": pw, "region": region})
+    return out
+
+
+def _normalize_account_list(data):
+    if isinstance(data, dict):
+        if isinstance(data.get("accounts"), list):
+            data = data["accounts"]
+        else:
+            return [{"uid": str(k), "pass": str(v)} for k, v in data.items()
+                    if isinstance(v, (str, int)) and str(k).strip() and str(v).strip()]
+    if not isinstance(data, list):
+        return []
+    out = []
+    for it in data:
+        if isinstance(it, dict):
+            out.append(it)
+    return out
+
+
+def _is_digits(s):
+    s = str(s or "").strip()
+    return s.isdigit() and 5 <= len(s) <= 15
+
+
+# ═══════════════════════════════════════════════════════════════
+#  SERVICE STATE
+# ═══════════════════════════════════════════════════════════════
+
+class SpamService:
+    def __init__(self, cfg):
+        self.cfg = cfg
+        self.data_dir = _resolve(cfg.get("data_dir") or "data")
+        os.makedirs(self.data_dir, exist_ok=True)
+        self.started_at = time.time()
+        self.accounts = load_accounts([_resolve(cfg.get("accounts_file") or "accounts.json")])
+        self.friend = None
+        self.invite = None
+        self.pool = None
+        self.invite_accounts = []
+        self.invite_tasks = []
+        self.invite_jobs = {}
+        self.invite_job_order = []
+        self._inv_seq = 0
+        self._log_file = os.path.join(self.data_dir, "spam_api.log")
+
+    # ---- friend engine ----
+    def _init_friend(self):
+        f = self.cfg["friend"]
+        if not f.get("enabled", True):
+            return
+        if not self.accounts:
+            _log("friend spam disabled: no accounts loaded", "WARN")
+            return
+        accs = [(a["uid"], a["pass"]) for a in self.accounts]
+        mx = int(f.get("max_accounts") or 0)
+        if mx > 0:
+            accs = accs[:mx]
+        self.friend = FriendSpamEngine(
+            accs, data_dir=self.data_dir,
+            concurrency=int(f.get("concurrency") or 30),
+            refresh_margin=float(f.get("token_refresh_margin") or 1800),
+            account_cooldown=float(f.get("account_cooldown") or 20.0),
+            log=lambda m: _log(m, "FRIEND"),
+        )
+        _log(f"friend engine ready: {len(self.friend.accounts)} accounts, "
+             f"tokens cached={len(self.friend.tokens)}, concurrency={self.friend.concurrency}")
+
+    # ---- invite pool ----
+    def _init_invite(self):
+        i = self.cfg["invite"]
+        if not i.get("enabled", True):
+            return
+        if not self.accounts:
+            _log("invite spam disabled: no accounts loaded", "WARN")
+            return
+        accs = list(self.accounts)
+        mx = int(i.get("max_accounts") or 0)
+        if mx > 0:
+            accs = accs[:mx]
+        login_mode = str(i.get("login_mode") or "auto").strip().lower()
+        if login_mode not in ("auto", "main", "alt"):
+            login_mode = "auto"
+        B.LOGIN_PARALLEL = max(1, int(i.get("login_parallel") or 4))
+        B.LOGIN_STAGGER = max(0.0, float(i.get("login_stagger") or 0.4))
+        B.SESSION_MAX_SECONDS = max(600, int(i.get("session_refresh_seconds") or 25200))
+        self.invite_accounts = [
+            B.Account(a["uid"], a["pass"], a["region"], login_mode) for a in accs
+        ]
+        self.pool = B.Pool(self.invite_accounts, int(i.get("window") or 10), float(i.get("step") or 1.2))
+        self.invite = {"max_accounts": mx, "login_mode": login_mode}
+        _log(f"invite pool ready: {len(self.invite_accounts)} accounts, "
+             f"window={self.pool.window}, step={self.pool.step}, "
+             f"login_parallel={B.LOGIN_PARALLEL}, session_refresh={B.SESSION_MAX_SECONDS}s")
+
+    async def start(self):
+        global _LOG_FILE
+        try:
+            os.makedirs(self.data_dir, exist_ok=True)
+            _LOG_FILE = self._log_file
+        except Exception:
+            pass
+        _log(f"{SERVICE_NAME} v{VERSION} starting: {len(self.accounts)} accounts loaded from accounts file")
+        self._init_friend()
+        self._init_invite()
+        if self.pool is not None:
+            self.invite_tasks = [
+                asyncio.create_task(self.pool.pump()),
+                asyncio.create_task(B.start_accounts(self.invite_accounts)),
+                asyncio.create_task(B.status_loop(self.pool)),
+            ]
+
+    async def stop(self):
+        # invite jobs
+        for jid in [j["job_id"] for j in self._active_invite_jobs()]:
+            self.stop_invite_job(job_id=jid)
+        for jid in list(self.invite_job_order):
+            j = self.invite_jobs.get(jid)
+            t = j.get("_task") if j else None
+            if t is not None and not t.done():
+                try:
+                    await asyncio.wait_for(asyncio.shield(t), timeout=2)
+                except Exception:
+                    t.cancel()
+        # friend jobs
+        if self.friend is not None:
+            await self.friend.shutdown()
+        for t in self.invite_tasks:
+            t.cancel()
+
+    # ---- invite pool helpers ----
+    def invite_pool_status(self):
+        if self.pool is None:
+            return {"enabled": False, "reason": "invite engine disabled or no accounts"}
+        on, busy, total = self.pool.counts()
+        return {
+            "enabled": True,
+            "online": on,
+            "ready": self.pool.ready_count(),
+            "preparing": self.pool.preparing_count(),
+            "busy": busy,
+            "total": total,
+            "errors": dict(list(self.pool.error_summary().items())[:15]),
+        }
+
+    def _active_invite_jobs(self):
+        out = []
+        for jid in self.invite_job_order:
+            j = self.invite_jobs.get(jid)
+            if j and j.get("running"):
+                out.append(j)
+        return out
+
+    @staticmethod
+    def invite_public_job(j):
+        return {k: j.get(k) for k in (
+            "job_id", "target", "duration", "interval", "tries", "running",
+            "attempts", "invites_sent", "failed", "last_account", "last_error",
+            "started_at", "ends_at", "finished_at", "error")}
+
+    def start_invite_job(self, target, duration=None, interval=None, tries=1):
+        if self.pool is None:
+            raise RuntimeError("invite engine is disabled")
+        i = self.cfg["invite"]
+        target = str(target).strip()
+        if not _is_digits(target):
+            raise ValueError("invalid target uid")
+        for j in self._active_invite_jobs():
+            if str(j.get("target")) == target:
+                return j, True
+        self._inv_seq += 1
+        jid = f"i{int(time.time() * 1000)}-{self._inv_seq}"
+        now = time.time()
+        dur = float(duration if duration is not None else i.get("duration") or 60)
+        dur = max(1.0, min(dur, 24 * 3600.0))
+        iv = float(interval if interval is not None else i.get("interval") or 1.0)
+        iv = max(0.2, min(iv, 60.0))
+        job = {
+            "job_id": jid, "target": target, "duration": dur, "interval": iv,
+            "tries": max(1, min(int(tries or 1), 5)),
+            "running": True, "attempts": 0, "invites_sent": 0, "failed": 0,
+            "last_account": None, "last_error": None, "last_invite_at": None,
+            "started_at": now, "ends_at": now + dur, "finished_at": None, "error": None,
+            "_stop": asyncio.Event(), "_task": None,
+        }
+        self.invite_jobs[jid] = job
+        self.invite_job_order.append(jid)
+        if len(self.invite_job_order) > 120:
+            for old in self.invite_job_order[:-120]:
+                self.invite_jobs.pop(old, None)
+            self.invite_job_order = self.invite_job_order[-120:]
+        job["_task"] = asyncio.create_task(self._invite_job_loop(job))
+        return job, False
+
+    async def _invite_job_loop(self, job):
+        pool = self.pool
+        try:
+            while not job["_stop"].is_set() and time.time() < job["ends_at"]:
+                t0 = time.time()
+                try:
+                    wait = min(float(self.cfg["invite"].get("queue_timeout") or 3.0),
+                               max(0.0, job["ends_at"] - time.time()))
+                    ok, acc, err = await pool.invite(job["target"], tries=job["tries"], wait=wait)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as e:
+                    ok, acc, err = False, None, f"{type(e).__name__}: {str(e)[:100]}"
+                job["attempts"] += 1
+                if ok:
+                    job["invites_sent"] += 1
+                    job["last_account"] = {
+                        "name": getattr(acc, "name", ""),
+                        "bot_uid": str(getattr(acc, "bot_uid", "")),
+                        "cfg_uid": str(getattr(acc, "cfg_uid", "")),
+                    }
+                    job["last_invite_at"] = time.time()
+                    job["last_error"] = None
+                else:
+                    job["failed"] += 1
+                    job["last_error"] = str(err or "invite failed")[:120]
+                elapsed = time.time() - t0
+                remaining = job["ends_at"] - time.time()
+                wait = max(0.0, min(max(job["interval"] - elapsed, 0.05), remaining))
+                if wait > 0:
+                    try:
+                        await asyncio.wait_for(job["_stop"].wait(), timeout=wait)
+                    except asyncio.TimeoutError:
+                        pass
+                    except asyncio.CancelledError:
+                        raise
+        except asyncio.CancelledError:
+            pass
+        except Exception as e:
+            job["error"] = f"{type(e).__name__}: {str(e)[:120]}"
+        finally:
+            job["running"] = False
+            job["finished_at"] = time.time()
+
+    def stop_invite_job(self, job_id=None, target=None, stop_all=False):
+        stopped = []
+        if job_id:
+            j = self.invite_jobs.get(str(job_id))
+            jobs = [j] if j and j.get("running") else []
+        elif target:
+            jobs = [j for j in self._active_invite_jobs() if str(j.get("target")) == str(target)]
+        else:
+            jobs = self._active_invite_jobs()
+        for j in jobs:
+            j["_stop"].set()
+            t = j.get("_task")
+            if t is not None and not t.done():
+                t.cancel()
+            stopped.append(j["job_id"])
+        return stopped
+
+    async def invite_one(self, target, tries=1, wait=None):
+        if self.pool is None:
+            return {"ok": False, "error": "invite engine is disabled"}
+        target = str(target).strip()
+        if not _is_digits(target):
+            return {"ok": False, "error": "invalid target uid"}
+        w = self.cfg["invite"].get("queue_timeout", 3.0) if wait is None else wait
+        try:
+            w = max(0.0, min(float(w), 60.0))
+        except Exception:
+            w = 3.0
+        ok, acc, err = await self.pool.invite(target, tries=max(1, min(int(tries or 1), 5)), wait=w)
+        on, busy, tot = self.pool.counts()
+        return {
+            "ok": bool(ok), "target": target,
+            "account": getattr(acc, "name", "") if acc else "",
+            "bot_uid": str(getattr(acc, "bot_uid", "")) if acc else "",
+            "cfg_uid": str(getattr(acc, "cfg_uid", "")) if acc else "",
+            "error": err or "",
+            "ready": self.pool.ready_count(), "online": on, "total": tot,
+        }
+
+    # ---- global status ----
+    def status(self):
+        fstatus = self.friend.status() if self.friend is not None else {"enabled": False}
+        istatus = self.invite_pool_status()
+        return {
+            "ok": True, "service": SERVICE_NAME, "version": VERSION,
+            "time": time.time(), "uptime_seconds": round(time.time() - self.started_at, 1),
+            "accounts_total": len(self.accounts),
+            "friend": fstatus,
+            "invite": istatus,
+            "jobs": {
+                "friend_active": len(self.friend.find_active()) if self.friend else 0,
+                "invite_active": len(self._active_invite_jobs()),
+            },
+        }
+
+
+# ═══════════════════════════════════════════════════════════════
+#  HTTP HANDLERS
+# ═══════════════════════════════════════════════════════════════
+
+def _svc(request) -> SpamService:
+    return request.app["svc"]
+
+
+async def _body(request):
+    if request.can_read_body:
+        try:
+            data = await request.json()
+            if isinstance(data, dict):
+                return data
+        except Exception:
+            # try form / query fallback
+            try:
+                post = await request.post()
+                return dict(post)
+            except Exception:
+                pass
+    return {}
+
+
+def _get_param(data, request, *names, default=None):
+    for n in names:
+        if n in data and data[n] not in (None, ""):
+            return data[n]
+        q = request.query.get(n)
+        if q not in (None, ""):
+            return q
+    return default
+
+
+def _parse_float(v, default=None):
+    try:
+        return float(v)
+    except Exception:
+        return default
+
+
+def _parse_int(v, default=None):
+    try:
+        return int(float(v))
+    except Exception:
+        return default
+
+
+async def h_root(request):
+    return web.json_response({"service": SERVICE_NAME, "version": VERSION, "status": "ok",
+                              "docs": "send X-API-Key header; see README"})
+
+
+async def h_health(request):
+    return web.json_response({"ok": True, "service": SERVICE_NAME, "version": VERSION,
+                              "time": time.time()})
+
+
+async def h_status(request):
+    return web.json_response(_svc(request).status())
+
+
+async def h_accounts(request):
+    svc = _svc(request)
+    return web.json_response({
+        "ok": True, "total": len(svc.accounts),
+        "friend_accounts": len(svc.friend.accounts) if svc.friend else 0,
+        "invite_accounts": len(svc.invite_accounts) if svc.pool else 0,
+        "uids_masked": ["***"] * len(svc.accounts),
+    })
+
+
+# ---------------- friend spam ----------------
+
+async def h_friend_start(request):
+    svc = _svc(request)
+    if svc.friend is None:
+        return web.json_response({"ok": False, "error": "friend engine is disabled"}, status=503)
+    data = await _body(request)
+    target = str(_get_param(data, request, "uid", "target", "target_uid", default="")).strip()
+    if not _is_digits(target):
+        return web.json_response({"ok": False, "error": "invalid target uid (5-15 digits)"}, status=400)
+    duration = _parse_float(_get_param(data, request, "duration", default=None), svc.cfg["friend"]["duration"])
+    delay = _parse_float(_get_param(data, request, "delay", default=None), svc.cfg["friend"]["delay"])
+    if duration is None or duration <= 0:
+        duration = float(svc.cfg["friend"]["duration"])
+    duration = max(1.0, min(duration, 24 * 3600.0))
+    if delay is None:
+        delay = float(svc.cfg["friend"]["delay"])
+    delay = max(0.0, min(delay, 600.0))
+    try:
+        jid, job, existed = svc.friend.start_job(target, duration=duration, delay=delay)
+    except Exception as e:
+        return web.json_response({"ok": False, "error": str(e)}, status=400)
+    _log(f"friend job start target={target} job={jid} duration={duration} delay={delay} existed={existed}", "FRIEND")
+    return web.json_response({"ok": True, "job_id": jid, "target": target, "duration": duration,
+                              "delay": delay, "accounts": len(svc.friend.accounts),
+                              "already_running": existed, "job": svc.friend.public_job(job)})
+
+
+async def h_friend_stop(request):
+    svc = _svc(request)
+    if svc.friend is None:
+        return web.json_response({"ok": False, "error": "friend engine is disabled"}, status=503)
+    data = await _body(request)
+    jid = _get_param(data, request, "job_id", "job", "id", default=None)
+    target = _get_param(data, request, "target", "uid", default=None)
+    stopped = svc.friend.stop_job(job_id=jid, target=target, stop_all=not jid and not target)
+    if stopped:
+        _log(f"friend job stop {stopped}", "FRIEND")
+    return web.json_response({"ok": True, "stopped": stopped, "count": len(stopped)})
+
+
+async def h_friend_stop_id(request):
+    svc = _svc(request)
+    if svc.friend is None:
+        return web.json_response({"ok": False, "error": "friend engine is disabled"}, status=503)
+    jid = request.match_info.get("job_id")
+    stopped = svc.friend.stop_job(job_id=jid)
+    if stopped:
+        _log(f"friend job stop {stopped}", "FRIEND")
+    return web.json_response({"ok": bool(stopped), "stopped": stopped,
+                              "error": None if stopped else "job not running"})
+
+
+async def h_friend_stats(request):
+    svc = _svc(request)
+    if svc.friend is None:
+        return web.json_response({"ok": False, "error": "friend engine is disabled"}, status=503)
+    j = svc.friend.get_job(request.match_info.get("job_id"))
+    if not j:
+        return web.json_response({"ok": False, "error": "job not found"}, status=404)
+    return web.json_response({"ok": True, "job": svc.friend.public_job(j)})
+
+
+async def h_friend_jobs(request):
+    svc = _svc(request)
+    if svc.friend is None:
+        return web.json_response({"ok": False, "error": "friend engine is disabled"}, status=503)
+    return web.json_response({"ok": True, "active": len(svc.friend.find_active()),
+                              "jobs": svc.friend.list_jobs()})
+
+
+async def h_friend_once(request):
+    svc = _svc(request)
+    if svc.friend is None:
+        return web.json_response({"ok": False, "error": "friend engine is disabled"}, status=503)
+    data = await _body(request)
+    target = str(_get_param(data, request, "uid", "target", "target_uid", default="")).strip()
+    if not _is_digits(target):
+        return web.json_response({"ok": False, "error": "invalid target uid (5-15 digits)"}, status=400)
+    try:
+        res = await svc.friend.run_once(target)
+    except Exception as e:
+        return web.json_response({"ok": False, "error": f"{type(e).__name__}: {e}"}, status=500)
+    _log(f"friend once target={target} result={res}", "FRIEND")
+    return web.json_response({"ok": True, "target": target, **res})
+
+
+# ---------------- invite spam ----------------
+
+async def h_invite_start(request):
+    svc = _svc(request)
+    if svc.pool is None:
+        return web.json_response({"ok": False, "error": "invite engine is disabled"}, status=503)
+    data = await _body(request)
+    target = str(_get_param(data, request, "uid", "target", "target_uid", default="")).strip()
+    if not _is_digits(target):
+        return web.json_response({"ok": False, "error": "invalid target uid (5-15 digits)"}, status=400)
+    duration = _parse_float(_get_param(data, request, "duration", default=None), None)
+    interval = _parse_float(_get_param(data, request, "interval", default=None), None)
+    tries = _parse_int(_get_param(data, request, "tries", default=None), 1)
+    try:
+        job, existed = svc.start_invite_job(target, duration=duration, interval=interval, tries=tries)
+    except Exception as e:
+        return web.json_response({"ok": False, "error": str(e)}, status=400)
+    _log(f"invite job start target={target} job={job['job_id']} duration={job['duration']} "
+         f"interval={job['interval']} existed={existed}", "INVITE")
+    return web.json_response({"ok": True, "job_id": job["job_id"], "target": target,
+                              "duration": job["duration"], "interval": job["interval"],
+                              "tries": job["tries"], "already_running": existed,
+                              "accounts": len(svc.invite_accounts),
+                              "job": svc.invite_public_job(job)})
+
+
+async def h_invite_stop(request):
+    svc = _svc(request)
+    if svc.pool is None:
+        return web.json_response({"ok": False, "error": "invite engine is disabled"}, status=503)
+    data = await _body(request)
+    jid = _get_param(data, request, "job_id", "job", "id", default=None)
+    target = _get_param(data, request, "target", "uid", default=None)
+    stopped = svc.stop_invite_job(job_id=jid, target=target, stop_all=not jid and not target)
+    if stopped:
+        _log(f"invite job stop {stopped}", "INVITE")
+    return web.json_response({"ok": True, "stopped": stopped, "count": len(stopped)})
+
+
+async def h_invite_stop_id(request):
+    svc = _svc(request)
+    if svc.pool is None:
+        return web.json_response({"ok": False, "error": "invite engine is disabled"}, status=503)
+    jid = request.match_info.get("job_id")
+    stopped = svc.stop_invite_job(job_id=jid)
+    if stopped:
+        _log(f"invite job stop {stopped}", "INVITE")
+    return web.json_response({"ok": bool(stopped), "stopped": stopped,
+                              "error": None if stopped else "job not running"})
+
+
+async def h_invite_stats(request):
+    svc = _svc(request)
+    if svc.pool is None:
+        return web.json_response({"ok": False, "error": "invite engine is disabled"}, status=503)
+    j = svc.invite_jobs.get(str(request.match_info.get("job_id")))
+    if not j:
+        return web.json_response({"ok": False, "error": "job not found"}, status=404)
+    return web.json_response({"ok": True, "job": svc.invite_public_job(j)})
+
+
+async def h_invite_jobs(request):
+    svc = _svc(request)
+    if svc.pool is None:
+        return web.json_response({"ok": False, "error": "invite engine is disabled"}, status=503)
+    jobs = [svc.invite_public_job(j) for j in
+            (svc.invite_jobs.get(x) for x in svc.invite_job_order[-40:]) if j]
+    return web.json_response({"ok": True, "active": len(svc._active_invite_jobs()), "jobs": jobs})
+
+
+async def h_invite_pool(request):
+    return web.json_response({"ok": True, **(_svc(request).invite_pool_status())})
+
+
+async def h_invite_one(request):
+    svc = _svc(request)
+    if svc.pool is None:
+        return web.json_response({"ok": False, "error": "invite engine is disabled"}, status=503)
+    data = await _body(request)
+    target = str(_get_param(data, request, "uid", "target", "target_uid", default="")).strip()
+    if not _is_digits(target):
+        return web.json_response({"ok": False, "error": "invalid target uid (5-15 digits)"}, status=400)
+    tries = _parse_int(_get_param(data, request, "tries", default=None), 1)
+    wait = _parse_float(_get_param(data, request, "wait", "timeout", default=None), None)
+    res = await svc.invite_one(target, tries=tries, wait=wait)
+    _log(f"invite one target={target} ok={res.get('ok')} err={res.get('error')}", "INVITE")
+    return web.json_response(res)
+
+
+# AYAN worker compatibility: GET /status, GET/POST /invite
+async def h_compat_status(request):
+    svc = _svc(request)
+    st = svc.invite_pool_status()
+    return web.json_response({
+        "online": st.get("online", 0), "total": st.get("total", 0),
+        "ready": st.get("ready", 0), "preparing": st.get("preparing", 0),
+        "busy": st.get("busy", 0),
+    })
+
+
+async def h_compat_invite(request):
+    svc = _svc(request)
+    if svc.pool is None:
+        return web.json_response({"ok": False, "error": "invite engine is disabled"}, status=503)
+    data = await _body(request)
+    target = str(_get_param(data, request, "uid", "target", default="")).strip()
+    if not _is_digits(target):
+        return web.json_response({"ok": False, "error": "invalid uid"}, status=400)
+    res = await svc.invite_one(target, tries=1, wait=0)
+    if not res.get("ok"):
+        res.setdefault("error", "invite failed")
+    return web.json_response(res)
+
+
+# ═══════════════════════════════════════════════════════════════
+#  APP FACTORY
+# ═══════════════════════════════════════════════════════════════
+
+def make_app(cfg):
+    api_secret = str(cfg.get("api_secret") or "")
+
+    @web.middleware
+    async def auth_mw(request, handler):
+        if request.path in ("/", "/health"):
+            return await handler(request)
+        given = (request.headers.get("X-API-Key") or request.headers.get("X-Secret") or "").strip()
+        if not given:
+            auth = request.headers.get("Authorization", "")
+            if auth.lower().startswith("bearer "):
+                given = auth[7:].strip()
+        if not given:
+            given = (request.query.get("key") or "").strip()
+        if not api_secret or not hmac.compare_digest(given.encode(), api_secret.encode()):
+            return web.json_response({"ok": False, "error": "unauthorized"}, status=401)
+        return await handler(request)
+
+    @web.middleware
+    async def errors_mw(request, handler):
+        try:
+            return await handler(request)
+        except web.HTTPException:
+            raise
+        except Exception as e:
+            tb = traceback.format_exc()
+            _log(f"handler error {request.method} {request.path}: {e!r}\n{tb}", "ERROR")
+            return web.json_response({"ok": False, "error": f"{type(e).__name__}: {str(e)[:150]}"}, status=500)
+
+    app = web.Application(middlewares=[errors_mw, auth_mw])
+    app.router.add_get("/", h_root)
+    app.router.add_get("/health", h_health)
+    app.router.add_get("/api/status", h_status)
+    app.router.add_get("/api/accounts", h_accounts)
+
+    # friend spam
+    app.router.add_post("/api/friend/start", h_friend_start)
+    app.router.add_post("/api/friend/stop", h_friend_stop)
+    app.router.add_post("/api/friend/stop/{job_id}", h_friend_stop_id)
+    app.router.add_get("/api/friend/stats/{job_id}", h_friend_stats)
+    app.router.add_get("/api/friend/jobs", h_friend_jobs)
+    app.router.add_post("/api/friend/once", h_friend_once)
+    # COOONT1 sp.py compatibility aliases (friend spam)
+    app.router.add_post("/api/spam/start", h_friend_start)
+    app.router.add_post("/api/spam/stop/{job_id}", h_friend_stop_id)
+    app.router.add_get("/api/spam/stats/{job_id}", h_friend_stats)
+    app.router.add_get("/api/spam/all", h_friend_jobs)
+    app.router.add_post("/api/spam/once", h_friend_once)
+
+    # invite spam
+    app.router.add_post("/api/invite/start", h_invite_start)
+    app.router.add_post("/api/invite/stop", h_invite_stop)
+    app.router.add_post("/api/invite/stop/{job_id}", h_invite_stop_id)
+    app.router.add_get("/api/invite/stats/{job_id}", h_invite_stats)
+    app.router.add_get("/api/invite/jobs", h_invite_jobs)
+    app.router.add_get("/api/invite/pool", h_invite_pool)
+    app.router.add_post("/api/invite/one", h_invite_one)
+    # AYAN worker compatibility
+    app.router.add_get("/status", h_compat_status)
+    app.router.add_get("/invite", h_compat_invite)
+    app.router.add_post("/invite", h_compat_invite)
+
+    async def on_startup(app):
+        os.makedirs(_resolve(cfg.get("data_dir") or "data"), exist_ok=True)
+        svc = SpamService(cfg)
+        app["svc"] = svc
+        await svc.start()
+
+    async def on_cleanup(app):
+        svc = app.get("svc")
+        if svc is not None:
+            try:
+                await svc.stop()
+            except Exception as e:
+                _log(f"cleanup error: {e!r}", "WARN")
+
+    app.on_startup.append(on_startup)
+    app.on_cleanup.append(on_cleanup)
+    return app
+
+
+def main():
+    cfg = load_config()
+    global _LOG_FILE
+    data_dir = _resolve(cfg.get("data_dir") or "data")
+    try:
+        os.makedirs(data_dir, exist_ok=True)
+        _LOG_FILE = os.path.join(data_dir, "spam_api.log")
+    except Exception:
+        _LOG_FILE = None
+    _log(f"config loaded: host={cfg['host']} port={cfg['port']} "
+         f"friend_enabled={cfg['friend']['enabled']} invite_enabled={cfg['invite']['enabled']} "
+         f"invite_max={cfg['invite']['max_accounts']} friend_max={cfg['friend']['max_accounts']}")
+    app = make_app(cfg)
+    try:
+        web.run_app(app, host=str(cfg.get("host") or "0.0.0.0"),
+                    port=int(cfg.get("port") or 8080), print=None, access_log=None)
+    except KeyboardInterrupt:
+        _log("stopped")
+
+
+if __name__ == "__main__":
+    main()
