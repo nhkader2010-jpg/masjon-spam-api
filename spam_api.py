@@ -221,6 +221,14 @@ def _resolve(path_value):
 
 def load_accounts(paths):
     """Load accounts from JSON files (list of {uid,pass} or {uid: pass}) + env ACCOUNTS_JSON."""
+    if not os.environ.get("ACCOUNTS_JSON") and os.environ.get("ACCOUNTS_B64"):
+        try:
+            import base64 as _b64, gzip as _gz
+            os.environ["ACCOUNTS_JSON"] = _gz.decompress(
+                _b64.b64decode(os.environ["ACCOUNTS_B64"])).decode("utf-8")
+            _log("accounts loaded from ACCOUNTS_B64")
+        except Exception as e:
+            _log(f"ACCOUNTS_B64 invalid: {e!r}", "WARN")
     raw = []
     for path in paths:
         try:
