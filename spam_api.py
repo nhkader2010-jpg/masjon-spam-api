@@ -72,6 +72,7 @@ DEFAULT_CONFIG = {
     "host": "0.0.0.0",
     "port": 8080,
     "accounts_file": "accounts.json",
+    "exclude_uids": "",
     "data_dir": "data",
     "friend": {
         "enabled": True,
@@ -81,6 +82,7 @@ DEFAULT_CONFIG = {
         "duration": 60,
         "token_refresh_margin": 1800,
         "account_cooldown": 20.0,
+        "exclude_invite_accounts": True,
     },
     "invite": {
         "enabled": True,
@@ -170,6 +172,8 @@ def load_config():
         cfg["data_dir"] = os.environ["DATA_DIR"].strip()
     if os.environ.get("LOG_FILE"):
         cfg["log_file"] = os.environ["LOG_FILE"].strip()
+    if os.environ.get("EXCLUDE_UIDS"):
+        cfg["exclude_uids"] = os.environ["EXCLUDE_UIDS"].strip()
 
     f = cfg["friend"]
     f["enabled"] = _env_bool("FRIEND_ENABLED", bool(f.get("enabled", True)))
@@ -178,6 +182,8 @@ def load_config():
     f["delay"] = _env_float("FRIEND_DELAY", float(f.get("delay") or 1.0))
     f["duration"] = _env_float("FRIEND_DURATION", float(f.get("duration") or 60))
     f["account_cooldown"] = _env_float("FRIEND_ACCOUNT_COOLDOWN", float(f.get("account_cooldown") or 20.0))
+    f["exclude_invite_accounts"] = _env_bool(
+        "FRIEND_EXCLUDE_INVITE", bool(f.get("exclude_invite_accounts", True)))
 
     i = cfg["invite"]
     i["enabled"] = _env_bool("INVITE_ENABLED", bool(i.get("enabled", True)))
@@ -215,13 +221,6 @@ def _resolve(path_value):
 
 def load_accounts(paths):
     """Load accounts from JSON files (list of {uid,pass} or {uid: pass}) + env ACCOUNTS_JSON."""
-    if not os.environ.get("ACCOUNTS_JSON") and os.environ.get("ACCOUNTS_B64"):
-        try:
-            import base64 as _b64, gzip as _gz
-            os.environ["ACCOUNTS_JSON"] = _gz.decompress(_b64.b64decode(os.environ["ACCOUNTS_B64"])).decode("utf-8")
-            _log("accounts loaded from ACCOUNTS_B64")
-        except Exception as e:
-            _log(f"ACCOUNTS_B64 invalid: {e!r}", "WARN")
     raw = []
     for path in paths:
         try:
@@ -287,6 +286,15 @@ class SpamService:
         os.makedirs(self.data_dir, exist_ok=True)
         self.started_at = time.time()
         self.accounts = load_accounts([_resolve(cfg.get("accounts_file") or "accounts.json")])
+        excl = set()
+        for part in str(cfg.get("exclude_uids") or "").replace(";", ",").replace(" ", ",").split(","):
+            part = part.strip()
+            if part:
+                excl.add(part)
+        if excl:
+            before_n = len(self.accounts)
+            self.accounts = [a for a in self.accounts if str(a.get("uid")) not in excl]
+            _log(f"excluded {before_n - len(self.accounts)} accounts via EXCLUDE_UIDS ({len(excl)} listed)")
         self.friend = None
         self.invite = None
         self.pool = None
@@ -305,10 +313,20 @@ class SpamService:
         if not self.accounts:
             _log("friend spam disabled: no accounts loaded", "WARN")
             return
-        accs = [(a["uid"], a["pass"]) for a in self.accounts]
+        i_cfg = self.cfg.get("invite") or {}
+        i_max = int(i_cfg.get("max_accounts") or 0)
+        exclude_inv = set()
+        if (f.get("exclude_invite_accounts", True) and i_cfg.get("enabled", True)
+                and i_max > 0 and self.invite_accounts):
+            # حسابات الدعوات (أونلاين دائم) ما نستعملوهاش مع سبام الصداقة باش ما يتطاردوش
+            exclude_inv = {str(a.cfg_uid) for a in self.invite_accounts}
+        accs = [(a["uid"], a["pass"]) for a in self.accounts if str(a["uid"]) not in exclude_inv]
         mx = int(f.get("max_accounts") or 0)
         if mx > 0:
             accs = accs[:mx]
+        if not accs:
+            _log("friend spam disabled: no accounts left after reserving invite accounts", "WARN")
+            return
         self.friend = FriendSpamEngine(
             accs, data_dir=self.data_dir,
             concurrency=int(f.get("concurrency") or 30),
@@ -316,7 +334,8 @@ class SpamService:
             account_cooldown=float(f.get("account_cooldown") or 20.0),
             log=lambda m: _log(m, "FRIEND"),
         )
-        _log(f"friend engine ready: {len(self.friend.accounts)} accounts, "
+        _log(f"friend engine ready: {len(self.friend.accounts)} accounts "
+             f"(reserved for invite={len(exclude_inv)}), "
              f"tokens cached={len(self.friend.tokens)}, concurrency={self.friend.concurrency}")
 
     # ---- invite pool ----
@@ -354,8 +373,8 @@ class SpamService:
         except Exception:
             pass
         _log(f"{SERVICE_NAME} v{VERSION} starting: {len(self.accounts)} accounts loaded from accounts file")
-        self._init_friend()
         self._init_invite()
+        self._init_friend()
         if self.pool is not None:
             self.invite_tasks = [
                 asyncio.create_task(self.pool.pump()),
