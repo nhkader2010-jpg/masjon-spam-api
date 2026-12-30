@@ -356,7 +356,15 @@ class SpamService:
             return
         accs = list(self.accounts)
         mx = int(i.get("max_accounts") or 0)
-        if mx > 0:
+        # INVITE_UIDS (optional): explicit comma-separated CFG UIDs chosen for the invite pool.
+        # Useful because some accounts cannot create squads (OpEnSq silently ignored by server).
+        inv_uids = [u.strip() for u in (os.environ.get("INVITE_UIDS") or "").split(",") if u.strip()]
+        if inv_uids:
+            by_uid = {str(a["uid"]): a for a in self.accounts}
+            picked = [by_uid[u] for u in inv_uids if u in by_uid]
+            _log(f"invite pool: {len(picked)}/{len(inv_uids)} accounts selected via INVITE_UIDS")
+            accs = picked
+        elif mx > 0:
             accs = accs[:mx]
         login_mode = str(i.get("login_mode") or "auto").strip().lower()
         if login_mode not in ("auto", "main", "alt"):
