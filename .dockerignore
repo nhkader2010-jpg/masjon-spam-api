@@ -1,6 +1,16 @@
 __pycache__/
 *.pyc
+*.pyo
 data/
 *.log
 .git/
 README.md
+bot/__pycache__/
+bot/Pb2/__pycache__/
+bot/MASJON_chat_log.txt
+bot/MASJON_music_log.txt
+bot/MASJON_friends_log.txt
+bot/MASJON_lag_log.txt
+bot/MASJON_lag_sessions.json
+bot/status_cache.pkl
+bot/MASJON_launcher_heartbeat.txt

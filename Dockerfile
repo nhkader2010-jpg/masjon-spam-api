@@ -2,7 +2,10 @@ FROM python:3.12-slim
 
 ENV PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1 \
-    PORT=8080
+    PORT=8080 \
+    PYTHONUTF8=1 \
+    PYTHONIOENCODING=utf-8 \
+    MALLOC_ARENA_MAX=2
 
 WORKDIR /app
 
@@ -12,4 +15,4 @@ RUN pip install --no-cache-dir -r requirements.txt
 COPY . .
 
 EXPOSE 8080
-CMD ["python", "spam_api.py"]
+CMD ["python", "run_all.py"]
