@@ -88,10 +88,10 @@ JWT_REFRESH_AHEAD = 2700           # المجدّد الخلفي: نجددو JWT
 JWT_REFRESH_CHECK = 60             # كل قداش ثانية يفيق المجدّد الخلفي
 JWT_REFRESH_RETRY = 300            # انتظار بعد فشل تجديد نفس الحساب
 JWT_WORKER_MARGIN = 300            # حماية داخل العامل: تجديد إذا بقى أقل من 5 دقائق
-_RELOGIN_LOCK = threading.Lock()   # كل تسجيلات الدخول متسلسلة (main لازم واحد بواحد)
+_RELOGIN_LOCK = threading.Lock()   # قديم (غير مستعمل): تسجيلات الدخول ولات متوازية بعزل كامل
 
 # ── رسائل الشات ──
-MSG_MIN_INTERVAL = 0.32    # أقل فاصل بين رسالة ورسالة (عبر كل الحسابات)
+MSG_MIN_INTERVAL = 0.20    # أقل فاصل بين رسالة ورسالة (عبر كل الحسابات) — سريع ومجرّب حي (5 رسائل/ثانية)
 MAX_MSG_BYTES = 400        # أقصى حجم للرسالة بالبايت (UTF-8)
 MAX_MESSAGES = 40
 COLOR_PALETTE = ["FFD166", "38BDF8", "34D399", "F87171", "A78BFA", "22D3EE", "FBBF24", "FB7185"]
@@ -936,71 +936,62 @@ def _relogin_sync(sess, stop_event=None, skip_if_fresh=0.0):
     if not acc_uid or not acc_pass:
         return None
 
-    # main engine لازم واحد بواحد → كل تسجيلات الدخول متسلسلة بين الخيوط
-    while not _RELOGIN_LOCK.acquire(timeout=0.25):
-        if stop_event is not None and stop_event.is_set():
-            return None
+    # ملاحظة: do_login مستقل بـ AsyncClient خاص به → نجمو نديرو relogin متوازي بلا قفل عام
+    if skip_if_fresh and _jwt_exp(sess.get("jwt")) - time.time() > skip_if_fresh:
+        return sess.get("uid")
+
+    async def _do():
+        engines = [("main", login_engine)]
+        try:
+            import MASJON_login_alt as _alt_engine
+            engines.append(("alt", _alt_engine))
+        except Exception as _e:
+            _log(f"relogin alt import error: {_e!r}")
+        for _round in range(2):
+            if _round:
+                await asyncio.sleep(0.8)
+            for _ename, _engine in engines:
+                if stop_event is not None and stop_event.is_set():
+                    return None
+                try:
+                    res = await asyncio.wait_for(_engine.do_login(acc_uid, acc_pass, region), 25)
+                except Exception as e:
+                    _log(f"relogin error ({_ename}) {acc_uid} round={_round + 1}: {e!r}")
+                    res = None
+                if res:
+                    return res
+        return None
+
     try:
-        if skip_if_fresh and _jwt_exp(sess.get("jwt")) - time.time() > skip_if_fresh:
-            return sess.get("uid")
-
-        async def _do():
-            engines = [("main", login_engine)]
-            try:
-                import MASJON_login_alt as _alt_engine
-                engines.append(("alt", _alt_engine))
-            except Exception as _e:
-                _log(f"relogin alt import error: {_e!r}")
-            for _round in range(2):
-                if _round:
-                    await asyncio.sleep(0.8)
-                for _ename, _engine in engines:
-                    if stop_event is not None and stop_event.is_set():
-                        return None
-                    try:
-                        res = await asyncio.wait_for(_engine.do_login(acc_uid, acc_pass, region), 25)
-                    except Exception as e:
-                        _log(f"relogin error ({_ename}) {acc_uid} round={_round + 1}: {e!r}")
-                        res = None
-                    if res:
-                        return res
-            return None
-
-        try:
-            res = asyncio.run(_do())
-        except Exception as e:
-            _log(f"relogin failed {acc_uid}: {e!r}")
-            res = None
-        if not res:
-            return None
-        try:
-            chat_ip = res.get("chat_ip")
-            chat_port = int(res.get("chat_port") or 0)
-            if not chat_ip or not chat_port:
-                chat_ip = res.get("remote_chat_ip") or chat_ip
-                chat_port = int(res.get("remote_chat_port") or res.get("chat_port") or 0)
-            _close_sockets(sess)
-            sess["uid"] = int(res["bot_uid"])
-            sess["jwt"] = res["token"]
-            sess["ts"] = int(res["timestamp"])
-            sess["key"] = _to_bytes(res["key"])
-            sess["iv"] = _to_bytes(res["iv"])
-            sess["online_ip"] = res["online_ip"]
-            sess["online_port"] = int(res["online_port"])
-            sess["chat_ip"] = chat_ip
-            sess["chat_port"] = chat_port
-            sess["name"] = res.get("account_name") or sess.get("name") or ""
-            # جيل جديد للجلسة: العامل لي يستعملها يلاحظ التبديل ويعاود يبني الباكتات والسياق
-            sess["gen"] = int(sess.get("gen") or 0) + 1
-            return sess["uid"]
-        except Exception as e:
-            _log(f"relogin session build error {acc_uid}: {e!r}")
-            return None
-    finally:
-        try:
-            _RELOGIN_LOCK.release()
-        except Exception:
-            pass
+        res = asyncio.run(_do())
+    except Exception as e:
+        _log(f"relogin failed {acc_uid}: {e!r}")
+        res = None
+    if not res:
+        return None
+    try:
+        chat_ip = res.get("chat_ip")
+        chat_port = int(res.get("chat_port") or 0)
+        if not chat_ip or not chat_port:
+            chat_ip = res.get("remote_chat_ip") or chat_ip
+            chat_port = int(res.get("remote_chat_port") or res.get("chat_port") or 0)
+        _close_sockets(sess)
+        sess["uid"] = int(res["bot_uid"])
+        sess["jwt"] = res["token"]
+        sess["ts"] = int(res["timestamp"])
+        sess["key"] = _to_bytes(res["key"])
+        sess["iv"] = _to_bytes(res["iv"])
+        sess["online_ip"] = res["online_ip"]
+        sess["online_port"] = int(res["online_port"])
+        sess["chat_ip"] = chat_ip
+        sess["chat_port"] = chat_port
+        sess["name"] = res.get("account_name") or sess.get("name") or ""
+        # جيل جديد للجلسة: العامل لي يستعملها يلاحظ التبديل ويعاود يبني الباكتات والسياق
+        sess["gen"] = int(sess.get("gen") or 0) + 1
+        return sess["uid"]
+    except Exception as e:
+        _log(f"relogin session build error {acc_uid}: {e!r}")
+        return None
 
 
 async def _acquire_login_lock_async():
@@ -1999,27 +1990,14 @@ class LagManager:
             _log(f"alt engine import error: {_e!r}")
 
         sem = asyncio.Semaphore(LOGIN_CONCURRENCY)
-        main_lock = asyncio.Lock()
 
-        async def _try(acc_uid, acc_pass, ename, engine, timeout, lock=None):
+        async def _try(acc_uid, acc_pass, ename, engine, timeout):
             t0 = time.monotonic()
             res = None
             err = f"{ename}: failed"
             try:
-                if lock is not None:
-                    async with lock:
-                        await _acquire_login_lock_async()
-                        try:
-                            res = await asyncio.wait_for(engine.do_login(acc_uid, acc_pass, self.region), timeout)
-                        finally:
-                            _RELOGIN_LOCK.release()
-                else:
-                    async with sem:
-                        await _acquire_login_lock_async()
-                        try:
-                            res = await asyncio.wait_for(engine.do_login(acc_uid, acc_pass, self.region), timeout)
-                        finally:
-                            _RELOGIN_LOCK.release()
+                async with sem:
+                    res = await asyncio.wait_for(engine.do_login(acc_uid, acc_pass, self.region), timeout)
             except Exception as e:
                 err = f"{ename}: {type(e).__name__}: {str(e)[:70]}"
             if not res:
@@ -2029,15 +2007,15 @@ class LagManager:
         async def _login_one(acc_uid, acc_pass):
             res = None
             last_err = "login failed"
-            # 1) main أولاً (أكثر استقراراً؛ لازم واحد بواحد — التوازي فيه يرجع Wrong UID/Password)
-            res, last_err = await _try(acc_uid, acc_pass, "main", login_engine, LOGIN_TIMEOUT_MAIN, lock=main_lock)
+            # 1) main أولاً — بالتوازي (كل نداء do_login مستقل بـ AsyncClient خاص به؛ تجربة 6/6 و12/12 ناجحة)
+            res, last_err = await _try(acc_uid, acc_pass, "main", login_engine, LOGIN_TIMEOUT_MAIN)
             # 2) احتياطي: alt
             if not res and alt_engine is not None:
                 res, last_err = await _try(acc_uid, acc_pass, "alt", alt_engine, LOGIN_TIMEOUT_ALT)
             # 3) محاولة أخيرة main بعد شوية راحة (أخطاء MajorLogin عابرة)
             if not res:
                 await asyncio.sleep(0.8)
-                res, last_err = await _try(acc_uid, acc_pass, "main", login_engine, LOGIN_TIMEOUT_MAIN, lock=main_lock)
+                res, last_err = await _try(acc_uid, acc_pass, "main", login_engine, LOGIN_TIMEOUT_MAIN)
             if not res:
                 self.failed[acc_uid] = last_err
                 return None
