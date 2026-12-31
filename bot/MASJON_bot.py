@@ -193,7 +193,14 @@ _private_cooldown = {}   # cooldown رد تلقائي على الرسائل ال
 _private_echo_waiters = {}   # انتظار صدى الرسائل الخاصة من الخادم (uid -> [Event,...])
 _private_format = {}         # أي صيغة قبلها الخادم لكل لاعب: 'jxe' ولا 'legacy'
 _squad_chat_room = None      # آخر غرفة شات سكواد دخلها البوت
+_squad_chat_owner = None     # uid قائد السكواد الحالي (chat_id تاع غرفة الشات)
 _bot_echo_ts = {}            # وقت آخر صدى لرسالة البوت حسب chat_id (باش نتحققو من التسليم)
+_chat_last_activity_ts = 0.0 # وقت آخر نشاط شات حقيقي (0x12) — لإعادة الاتصال وقت الخمول
+_chat_last_connect_ts = 0.0  # وقت آخر اتصال ناجح بسيرفر الشات
+_chat_conn_gen = 0           # رقم جيل اتصال الشات (يزيد عند كل اتصال جديد)
+_chat_refresh_task = None    # مهمة إعادة التوصيل الدورية لسوكيت الشات
+CHAT_REFRESH_INTERVAL = 300.0   # نعاودو نفتحو سوكيت الشات كل 5 دقائق وقت الخمول (يمنع تعطّل الاستقبال)
+CHAT_REFRESH_IDLE_GAP = 12.0    # ما نعاودوش الاتصال إلا إذا كان الشات خامل منذ 12 ثانية
 
 _clan_msg_key = None
 _clan_msg_iv = None
@@ -375,10 +382,12 @@ async def SEndMsG(H, message, Uid, chat_id, key, iv):
 
 
 async def SEndPacKeT(OnLinE, ChaT, TypE, PacKeT):
+    global _chat_last_activity_ts
     if TypE == 'ChaT' and ChaT:
         if whisper_writer is None or not PacKeT:
             return
         whisper_writer.write(PacKeT); await whisper_writer.drain()
+        _chat_last_activity_ts = time.time()
     elif TypE == 'OnLine':
         if online_writer is None or not PacKeT:
             return
@@ -550,15 +559,79 @@ async def send_welcome(chat_code, key, iv, delay=None, dedup_key=None):
     await safe_send_message(0, WELCOME_TEXT, None, chat_code, key, iv)
 
 
-async def _squad_welcome_verify(owner_uid, chat_code, key, iv, t0):
-    """إذا الترحيب ما رجعش صدى (1807) نعاودو auth الشات ونبعثو مرة أخرى."""
+def _force_chat_reconnect(reason=""):
+    """نغلق سوكيت الشات الحالي؛ TcPChaT يعاود يتصل ويتصلح الاستقبال تلقائياً."""
+    w = whisper_writer
+    if w is not None:
+        try:
+            _chat_log(f"chat reconnect requested: {reason}")
+            w.close()
+        except Exception:
+            pass
+
+
+async def _squad_chat_reauth(owner_uid, chat_code, key, iv, reason="", tries=3):
+    """إعادة auth غرفة السكواد الحالية بعد إعادة اتصال الشات (بلا ترحيب جديد)."""
+    await asyncio.sleep(0.3)
+    for _att in range(1, tries + 1):
+        if str(_squad_chat_room) != str(chat_code):
+            return
+        try:
+            INV = await AutH_Chat(3, owner_uid, chat_code, key, iv)
+            await SEndPacKeT(whisper_writer, online_writer, 'ChaT', INV)
+            _chat_log(f"squad chat re-auth sent chat_id={owner_uid} room={chat_code} try={_att} ({reason})")
+        except Exception as _ae:
+            _chat_log(f"squad chat re-auth error try={_att}: {_ae!r}")
+            return
+        await asyncio.sleep(0.45)
+
+
+async def _chat_refresh_loop():
+    """إعادة توصيل دورية لسوكيت الشات وقت الخمول: السيرفر كيوقف توزيع رسائل الغرفة
+    على اتصال طويل العمر (كيبقى يبعث ACK بلا ما توصل الرسائل). Refresh كل 5 دقائق يمنعها."""
+    while True:
+        await asyncio.sleep(20)
+        try:
+            w = whisper_writer
+            if w is None or w.is_closing():
+                continue
+            now = time.time()
+            if (now - _chat_last_connect_ts) < CHAT_REFRESH_INTERVAL:
+                continue
+            if (now - _chat_last_activity_ts) < CHAT_REFRESH_IDLE_GAP:
+                continue
+            _force_chat_reconnect(f"periodic refresh age={int(now - _chat_last_connect_ts)}s")
+            # نستنى باش TcPChaT يعاود يتصل ويعاود auth الغرفة الحالية
+            await asyncio.sleep(4.0)
+        except asyncio.CancelledError:
+            return
+        except Exception as _e:
+            try:
+                _chat_log(f"chat refresh loop err: {_e!r}")
+            except Exception:
+                pass
+
+
+async def _squad_welcome_verify(owner_uid, chat_code, key, iv, t0, _round=0):
+    """إذا الترحيب ما رجعش صدى: نعاودو اتصال الشات + auth + نبعثو الترحيب مرة أخرى."""
     try:
         await asyncio.sleep(2.4)
         if str(_squad_chat_room) != str(chat_code):
             return
         if _bot_echo_ts.get(str(chat_code), 0.0) >= t0:
             return
-        _chat_log(f"squad welcome echo missing room={chat_code} -> re-auth & resend")
+        if _round >= 2:
+            _chat_log(f"squad welcome echo still missing room={chat_code} after {_round} retries")
+            return
+        _chat_log(f"squad welcome echo missing room={chat_code} -> reconnect chat & resend (round {_round + 1})")
+        _gen0 = _chat_conn_gen
+        _force_chat_reconnect(f"no welcome echo room={chat_code}")
+        _t_wait = time.time()
+        while time.time() - _t_wait < 4.0 and _chat_conn_gen == _gen0:
+            await asyncio.sleep(0.1)
+        await asyncio.sleep(1.0)
+        if str(_squad_chat_room) != str(chat_code):
+            return
         try:
             inv = await AutH_Chat(3, owner_uid, chat_code, key, iv)
             await SEndPacKeT(whisper_writer, online_writer, 'ChaT', inv)
@@ -566,16 +639,19 @@ async def _squad_welcome_verify(owner_uid, chat_code, key, iv, t0):
         except Exception as _e:
             _chat_log(f"squad chat auth retry err: {_e!r}")
         await asyncio.sleep(0.5)
+        _t1 = time.time()
         WELCOMED.pop(chat_code, None)
         await send_welcome(owner_uid, key, iv, delay=0.0, dedup_key=chat_code)
+        asyncio.create_task(_squad_welcome_verify(owner_uid, chat_code, key, iv, _t1, _round + 1))
     except Exception as _e:
         _chat_log(f"squad welcome verify err: {_e!r}")
 
 
 async def _squad_chat_join(owner_uid, chat_code, key, iv, old_room=None):
     """دخول شات السكواد: خروج من الغرفة القديمة + auth متكرر + ترحيب مع تحقق."""
-    global _squad_chat_room
+    global _squad_chat_room, _squad_chat_owner
     _squad_chat_room = chat_code
+    _squad_chat_owner = owner_uid
     if old_room and str(old_room) != str(chat_code):
         try:
             lv = await leave_channel_req(old_room, 3, key, iv)
@@ -988,7 +1064,7 @@ BAN_PERIOD_MAP_EN = {
 async def TcPOnLine(ip, port, key, iv, AutHToKen, reconnect_delay=0.5):
     global online_writer, whisper_writer, region
     global pending_ghost_future, ghost_team_id, ghost_squad_code
-    global bot_uid, _last_online_err, _last_squad_accept, _squad_chat_room
+    global bot_uid, _last_online_err, _last_squad_accept, _squad_chat_room, _squad_chat_owner
 
     ka_task = None
     _last_squad_invite = (None, 0.0)   # (uid الداعي، وقت) — لمتابعة اللاغ بالإيدي
@@ -1212,6 +1288,7 @@ async def TcPOnLine(ip, port, key, iv, AutHToKen, reconnect_delay=0.5):
                         _old_chat_room = _squad_chat_room
                         if str(chat_code) != str(_old_chat_room):
                             _squad_chat_room = chat_code
+                            _squad_chat_owner = uid_g
                             asyncio.create_task(_squad_chat_join(uid_g, chat_code, key, iv, _old_chat_room))
                         else:
                             _chat_log(f"squad chat already active room={chat_code} -> no re-auth")
@@ -1258,6 +1335,9 @@ async def TcPOnLine(ip, port, key, iv, AutHToKen, reconnect_delay=0.5):
                                     pass
                                 LeAvE = await leave_channel_req(chat_code, 3, key, iv)
                                 await SEndPacKeT(whisper_writer, online_writer, 'ChaT', LeAvE)
+                                if str(_squad_chat_room) == str(chat_code):
+                                    _squad_chat_room = None
+                                    _squad_chat_owner = None
                                 print("🚪 Kicked! Left the channel")
                 except Exception:
                     pass
@@ -1291,6 +1371,7 @@ async def TcPChaT(ip, port, AutHToKen, key, iv, ready_event, region,
     global freeze_running, freeze_task
     global _clan_message_task, _clan_msg_key, _clan_msg_iv
     global _clan_msg_bot_uid, _clan_msg_clan_id
+    global _chat_last_connect_ts, _chat_last_activity_ts, _chat_conn_gen, _chat_refresh_task
 
     print(f"📡 {region} → TCP CHAT connecting...")
 
@@ -1305,6 +1386,19 @@ async def TcPChaT(ip, port, AutHToKen, key, iv, ready_event, region,
             ready_event.set()
             print(f"✅ CHAT connected to {ip}:{port}")
             chat_ka_task = asyncio.create_task(_keepalive_loop(writer, region, 8.0))
+
+            # كل اتصال جديد (أول مرة ولا بعد reconnect/refresh): نعاودو auth غرفة السكواد الحالية
+            _chat_conn_gen += 1
+            _chat_last_connect_ts = time.time()
+            _chat_last_activity_ts = time.time()
+            if _chat_conn_gen > 1 or _squad_chat_room is not None:
+                _chat_log(f"chat socket connected gen={_chat_conn_gen} room={_squad_chat_room}")
+            if _squad_chat_owner is not None and _squad_chat_room is not None:
+                asyncio.create_task(_squad_chat_reauth(
+                    _squad_chat_owner, _squad_chat_room, key, iv,
+                    reason=f"chat-reconnect gen={_chat_conn_gen}"))
+            if _chat_refresh_task is None or _chat_refresh_task.done():
+                _chat_refresh_task = asyncio.create_task(_chat_refresh_loop())
 
             if clan_id and clan_data:
                 try:
@@ -1355,6 +1449,7 @@ async def TcPChaT(ip, port, AutHToKen, key, iv, ready_event, region,
                         if _ptype not in (0xf1, 0x02):
                             _chat_log(f"RX pkt type={_ptype:02x} len={len(_payload)}")
                         continue
+                    _chat_last_activity_ts = time.time()
                     data = _payload
                     try:
                         response = await DecodeWhisperMessage(data.hex())
@@ -2245,6 +2340,7 @@ async def offline_status_notice():
 
 async def MaiiiinE():
     global bot_uid, ToKen, region, _QUIET, SERVER_URL, _bc_key, _bc_iv, _bc_clan_id
+    global _squad_chat_room, _squad_chat_owner
     _QUIET = False
 
     print_banner()
@@ -2370,6 +2466,10 @@ async def MaiiiinE():
         int(result["bot_uid"]), result["token"],
         int(timestamp), key, iv, region=result["region"]
     )
+
+    # جلسة جديدة = ما كاينش غرفة سكواد حالية (باش ما نبعثوش auth لغرفة قديمة بعد relogin)
+    _squad_chat_room = None
+    _squad_chat_owner = None
 
     ready_event = asyncio.Event()
     t1 = asyncio.create_task(
