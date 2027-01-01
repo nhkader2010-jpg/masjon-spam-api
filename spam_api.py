@@ -62,6 +62,7 @@ from aiohttp import web  # noqa: E402
 
 import AYAN_squad_bot as B  # noqa: E402
 from friend_spam import FriendSpamEngine, jwt_exp  # noqa: E402
+from join_spam import JoinSpamEngine, load_join_accounts  # noqa: E402
 
 SERVICE_NAME = "MASJON SPAM API"
 VERSION = "1.0"
@@ -96,6 +97,23 @@ DEFAULT_CONFIG = {
         "interval": 1.0,
         "queue_timeout": 3.0,
         "login_mode": "auto",
+    },
+    "join_spam": {
+        "enabled": True,
+        "max_accounts": 0,
+        "accounts_file": "",
+        "account_sources": ["chatspam", "joinspam"],
+        "login_parallel": 8,
+        "login_stagger": 0.2,
+        "session_refresh_seconds": 1800,
+        "session_refresh_margin": 300,
+        "duration": 60,
+        "interval": 0.5,
+        "burst_limit": 6,
+        "reconnect_delay": 0.4,
+        "sockets": "online",
+        "start_stagger": 0.05,
+        "connect_timeout": 10.0,
     },
 }
 
@@ -197,6 +215,26 @@ def load_config():
     i["interval"] = _env_float("INVITE_INTERVAL", float(i.get("interval") or 1.0))
     i["queue_timeout"] = _env_float("INVITE_QUEUE_TIMEOUT", float(i.get("queue_timeout") or 3.0))
 
+    j = cfg["join_spam"]
+    j["enabled"] = _env_bool("JOINSPAM_ENABLED", bool(j.get("enabled", True)))
+    j["max_accounts"] = _env_int("JOINSPAM_MAX_ACCOUNTS", int(j.get("max_accounts") or 0))
+    if os.environ.get("JOINSPAM_ACCOUNTS_FILE"):
+        j["accounts_file"] = os.environ["JOINSPAM_ACCOUNTS_FILE"].strip()
+    j["login_parallel"] = _env_int("JOINSPAM_LOGIN_PARALLEL", int(j.get("login_parallel") or 8))
+    j["login_stagger"] = _env_float("JOINSPAM_LOGIN_STAGGER", float(j.get("login_stagger") or 0.2))
+    j["session_refresh_seconds"] = _env_int(
+        "JOINSPAM_SESSION_REFRESH", int(j.get("session_refresh_seconds") or 1800))
+    j["session_refresh_margin"] = _env_int(
+        "JOINSPAM_SESSION_MARGIN", int(j.get("session_refresh_margin") or 300))
+    j["duration"] = _env_float("JOINSPAM_DURATION", float(j.get("duration") or 60))
+    j["interval"] = _env_float("JOINSPAM_INTERVAL", float(j.get("interval") or 0.5))
+    j["burst_limit"] = _env_int("JOINSPAM_BURST_LIMIT", int(j.get("burst_limit") or 6))
+    j["reconnect_delay"] = _env_float("JOINSPAM_RECONNECT_DELAY", float(j.get("reconnect_delay") or 0.4))
+    if os.environ.get("JOINSPAM_SOCKETS"):
+        j["sockets"] = os.environ["JOINSPAM_SOCKETS"].strip().lower()
+    j["start_stagger"] = _env_float("JOINSPAM_START_STAGGER", float(j.get("start_stagger") or 0.05))
+    j["connect_timeout"] = _env_float("JOINSPAM_CONNECT_TIMEOUT", float(j.get("connect_timeout") or 10.0))
+
     if not cfg.get("api_secret"):
         # no secret configured: create one and save it (dev convenience)
         cfg["api_secret"] = "masjon_" + secrets.token_urlsafe(18)
@@ -258,7 +296,9 @@ def load_accounts(paths):
             continue
         seen.add(uid)
         region = str(it.get("region") or "ME").strip().upper() or "ME"
-        out.append({"uid": uid, "pass": pw, "region": region})
+        out.append({"uid": uid, "pass": pw, "region": region,
+                    "source": str(it.get("source") or "").strip(),
+                    "name": str(it.get("name") or it.get("login_name") or "").strip()})
     return out
 
 
@@ -299,6 +339,7 @@ class SpamService:
             part = part.strip()
             if part:
                 excl.add(part)
+        self.exclude_uids = excl
         if excl:
             before_n = len(self.accounts)
             self.accounts = [a for a in self.accounts if str(a.get("uid")) not in excl]
@@ -311,6 +352,8 @@ class SpamService:
         self.invite_jobs = {}
         self.invite_job_order = []
         self._inv_seq = 0
+        self.join_spam = None
+        self.join_account_uids = set()
         self._log_file = os.path.join(self.data_dir, "spam_api.log")
 
     # ---- friend engine ----
@@ -328,6 +371,7 @@ class SpamService:
                 and i_max > 0 and self.invite_accounts):
             # حسابات الدعوات (أونلاين دائم) ما نستعملوهاش مع سبام الصداقة باش ما يتطاردوش
             exclude_inv = {str(a.cfg_uid) for a in self.invite_accounts}
+        exclude_inv |= set(self.join_account_uids or set())
         accs = [(a["uid"], a["pass"]) for a in self.accounts if str(a["uid"]) not in exclude_inv]
         mx = int(f.get("max_accounts") or 0)
         if mx > 0:
@@ -354,14 +398,14 @@ class SpamService:
         if not self.accounts:
             _log("invite spam disabled: no accounts loaded", "WARN")
             return
-        accs = list(self.accounts)
+        accs = [a for a in self.accounts if str(a["uid"]) not in self.join_account_uids]
         mx = int(i.get("max_accounts") or 0)
         # INVITE_UIDS (optional): explicit comma-separated CFG UIDs chosen for the invite pool.
         # Useful because some accounts cannot create squads (OpEnSq silently ignored by server).
         inv_uids = [u.strip() for u in (os.environ.get("INVITE_UIDS") or "").split(",") if u.strip()]
         if inv_uids:
             by_uid = {str(a["uid"]): a for a in self.accounts}
-            picked = [by_uid[u] for u in inv_uids if u in by_uid]
+            picked = [by_uid[u] for u in inv_uids if u in by_uid and u not in self.join_account_uids]
             _log(f"invite pool: {len(picked)}/{len(inv_uids)} accounts selected via INVITE_UIDS")
             accs = picked
         elif mx > 0:
@@ -381,6 +425,42 @@ class SpamService:
              f"window={self.pool.window}, step={self.pool.step}, "
              f"login_parallel={B.LOGIN_PARALLEL}, session_refresh={B.SESSION_MAX_SECONDS}s")
 
+    # ---- join-request ("حجز") spam pool ----
+    def _init_joinspam(self):
+        j = self.cfg.get("join_spam") or {}
+        if not j.get("enabled", True):
+            _log("join spam disabled by config", "WARN")
+            return
+        try:
+            accs = load_join_accounts(j, main_accounts=self.accounts,
+                                      exclude_uids=self.exclude_uids)
+        except Exception as e:
+            _log(f"join spam accounts load error: {e!r}", "WARN")
+            accs = []
+        self.join_account_uids = {str(a["uid"]) for a in accs}
+        if not accs:
+            _log("join spam disabled: no dedicated accounts loaded "
+                 "(set JOINSPAM_ACCOUNTS_B64 / JOINSPAM_ACCOUNTS_FILE)", "WARN")
+            return
+        self.join_spam = JoinSpamEngine(
+            accs,
+            log=lambda m: _log(m, "JOIN"),
+            login_parallel=int(j.get("login_parallel") or 8),
+            login_stagger=float(j.get("login_stagger") or 0.2),
+            session_refresh=int(j.get("session_refresh_seconds") or 1800),
+            session_refresh_margin=int(j.get("session_refresh_margin") or 300),
+            duration=float(j.get("duration") or 60),
+            interval=float(j.get("interval") or 0.5),
+            burst_limit=int(j.get("burst_limit") or 50),
+            reconnect_delay=float(j.get("reconnect_delay") or 0.5),
+            sockets=str(j.get("sockets") or "both"),
+            start_stagger=float(j.get("start_stagger") or 0.05),
+            connect_timeout=float(j.get("connect_timeout") or 10.0),
+        )
+        _log(f"join spam engine ready: {len(self.join_spam.accounts)} accounts, "
+             f"sockets={self.join_spam.modes}, interval={self.join_spam.interval}s, "
+             f"burst={self.join_spam.burst_limit}, login_parallel={self.join_spam.login_parallel}")
+
     async def start(self):
         global _LOG_FILE
         try:
@@ -389,6 +469,7 @@ class SpamService:
         except Exception:
             pass
         _log(f"{SERVICE_NAME} v{VERSION} starting: {len(self.accounts)} accounts loaded from accounts file")
+        self._init_joinspam()
         self._init_invite()
         self._init_friend()
         if self.pool is not None:
@@ -410,6 +491,12 @@ class SpamService:
                     await asyncio.wait_for(asyncio.shield(t), timeout=2)
                 except Exception:
                     t.cancel()
+        # join-request ("حجز") jobs
+        if self.join_spam is not None:
+            try:
+                await self.join_spam.shutdown()
+            except Exception as e:
+                _log(f"join spam shutdown error: {e!r}", "WARN")
         # friend jobs
         if self.friend is not None:
             await self.friend.shutdown()
@@ -570,15 +657,19 @@ class SpamService:
     def status(self):
         fstatus = self.friend.status() if self.friend is not None else {"enabled": False}
         istatus = self.invite_pool_status()
+        jstatus = self.join_spam.status() if self.join_spam is not None else {"enabled": False}
         return {
             "ok": True, "service": SERVICE_NAME, "version": VERSION,
             "time": time.time(), "uptime_seconds": round(time.time() - self.started_at, 1),
             "accounts_total": len(self.accounts),
+            "join_accounts_total": len(self.join_spam.accounts) if self.join_spam is not None else 0,
             "friend": fstatus,
             "invite": istatus,
+            "joinspam": jstatus,
             "jobs": {
                 "friend_active": len(self.friend.find_active()) if self.friend else 0,
                 "invite_active": len(self._active_invite_jobs()),
+                "joinspam_active": len(self.join_spam._active_jobs()) if self.join_spam else 0,
             },
         }
 
@@ -651,6 +742,7 @@ async def h_accounts(request):
         "ok": True, "total": len(svc.accounts),
         "friend_accounts": len(svc.friend.accounts) if svc.friend else 0,
         "invite_accounts": len(svc.invite_accounts) if svc.pool else 0,
+        "joinspam_accounts": len(svc.join_spam.accounts) if svc.join_spam else 0,
         "uids_masked": ["***"] * len(svc.accounts),
     })
 
@@ -831,6 +923,84 @@ async def h_invite_one(request):
     return web.json_response(res)
 
 
+# ---------------- join-request ("حجز") spam ----------------
+
+async def h_joinspam_start(request):
+    svc = _svc(request)
+    if svc.join_spam is None:
+        return web.json_response(
+            {"ok": False, "error": "join spam engine is disabled (no dedicated accounts)"}, status=503)
+    data = await _body(request)
+    target = str(_get_param(data, request, "uid", "target", "target_uid", default="")).strip()
+    if not _is_digits(target):
+        return web.json_response({"ok": False, "error": "invalid target uid (5-15 digits)"}, status=400)
+    duration = _parse_float(_get_param(data, request, "duration", default=None), None)
+    interval = _parse_float(_get_param(data, request, "interval", default=None), None)
+    try:
+        job, existed = svc.join_spam.start_job(target, duration=duration, interval=interval)
+    except Exception as e:
+        return web.json_response({"ok": False, "error": str(e)}, status=400)
+    _log(f"join job start target={target} job={job['job_id']} duration={job['duration']} "
+         f"interval={job['interval']} existed={existed}", "JOIN")
+    return web.json_response({"ok": True, "job_id": job["job_id"], "target": target,
+                              "duration": job["duration"], "interval": job["interval"],
+                              "already_running": existed,
+                              "accounts": len(svc.join_spam.accounts),
+                              "job": svc.join_spam.public_job(job)})
+
+
+async def h_joinspam_stop(request):
+    svc = _svc(request)
+    if svc.join_spam is None:
+        return web.json_response({"ok": False, "error": "join spam engine is disabled"}, status=503)
+    data = await _body(request)
+    jid = _get_param(data, request, "job_id", "job", "id", default=None)
+    target = _get_param(data, request, "target", "uid", default=None)
+    stopped = svc.join_spam.stop_job(job_id=jid, target=target,
+                                     stop_all=not jid and not target)
+    if stopped:
+        _log(f"join job stop {stopped}", "JOIN")
+    return web.json_response({"ok": True, "stopped": stopped, "count": len(stopped)})
+
+
+async def h_joinspam_stop_id(request):
+    svc = _svc(request)
+    if svc.join_spam is None:
+        return web.json_response({"ok": False, "error": "join spam engine is disabled"}, status=503)
+    jid = request.match_info.get("job_id")
+    stopped = svc.join_spam.stop_job(job_id=jid)
+    if stopped:
+        _log(f"join job stop {stopped}", "JOIN")
+    return web.json_response({"ok": bool(stopped), "stopped": stopped,
+                              "error": None if stopped else "job not running"})
+
+
+async def h_joinspam_stats(request):
+    svc = _svc(request)
+    if svc.join_spam is None:
+        return web.json_response({"ok": False, "error": "join spam engine is disabled"}, status=503)
+    j = svc.join_spam.jobs.get(str(request.match_info.get("job_id")))
+    if not j:
+        return web.json_response({"ok": False, "error": "job not found"}, status=404)
+    return web.json_response({"ok": True, "job": svc.join_spam.public_job(j)})
+
+
+async def h_joinspam_jobs(request):
+    svc = _svc(request)
+    if svc.join_spam is None:
+        return web.json_response({"ok": False, "error": "join spam engine is disabled"}, status=503)
+    jobs = [svc.join_spam.public_job(svc.join_spam.jobs[x])
+            for x in svc.join_spam.job_order[-40:] if x in svc.join_spam.jobs]
+    return web.json_response({"ok": True, "active": len(svc.join_spam._active_jobs()), "jobs": jobs})
+
+
+async def h_joinspam_pool(request):
+    svc = _svc(request)
+    if svc.join_spam is None:
+        return web.json_response({"ok": True, "enabled": False})
+    return web.json_response({"ok": True, **svc.join_spam.pool_status()})
+
+
 # AYAN worker compatibility: GET /status, GET/POST /invite
 async def h_compat_status(request):
     svc = _svc(request)
@@ -917,6 +1087,13 @@ def make_app(cfg):
     app.router.add_get("/api/invite/jobs", h_invite_jobs)
     app.router.add_get("/api/invite/pool", h_invite_pool)
     app.router.add_post("/api/invite/one", h_invite_one)
+    # join-request ("حجز") spam
+    app.router.add_post("/api/joinspam/start", h_joinspam_start)
+    app.router.add_post("/api/joinspam/stop", h_joinspam_stop)
+    app.router.add_post("/api/joinspam/stop/{job_id}", h_joinspam_stop_id)
+    app.router.add_get("/api/joinspam/stats/{job_id}", h_joinspam_stats)
+    app.router.add_get("/api/joinspam/jobs", h_joinspam_jobs)
+    app.router.add_get("/api/joinspam/pool", h_joinspam_pool)
     # AYAN worker compatibility
     app.router.add_get("/status", h_compat_status)
     app.router.add_get("/invite", h_compat_invite)
@@ -952,6 +1129,7 @@ def main():
         _LOG_FILE = None
     _log(f"config loaded: host={cfg['host']} port={cfg['port']} "
          f"friend_enabled={cfg['friend']['enabled']} invite_enabled={cfg['invite']['enabled']} "
+         f"joinspam_enabled={cfg['join_spam']['enabled']} "
          f"invite_max={cfg['invite']['max_accounts']} friend_max={cfg['friend']['max_accounts']}")
     app = make_app(cfg)
     try:

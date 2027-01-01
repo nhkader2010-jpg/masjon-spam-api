@@ -4,15 +4,18 @@
 الإعداد: ملف MASJON_spam_api.json جنب البوت:
     {"url": "https://your-app.onrender.com", "key": "API_SECRET"}
 
-أوامر المالك:
-    /spam <uid> [المدة] [الفاصل]      سبام الصداقة + سبام دعوات السكواد (انضمام لفريق) مع بعض
-    /fspam <uid> [المدة]              سبام طلبات الصداقة فقط (افتراضي 60 ثانية)
+أوامر المالك (وأيضاً الأدمنز ما عدا طلبات الصداقة وربط الاستضافة):
+    /spam <uid> [المدة] [الفاصل]      سبام الصداقة + دعوات السكواد + الحجز مع بعض
+                                      (للأدمن: دعوات + حجز فقط بلا طلبات صداقة)
+    /fspam <uid> [المدة]              سبام طلبات الصداقة فقط (للمالك فقط، افتراضي 60 ثانية)
     /fspamstop                        إيقاف سبام الصداقة
     /ispam <uid> [المدة] [الفاصل]     سبام دعوات السكواد فقط (افتراضي 60s / 1s)
     /ispamstop                        إيقاف سبام الدعوات
-    /spamstop                         إيقاف الزوجين
+    /hspam <uid> [المدة] [الفاصل]     سبام الحجز: طلبات انضمام للسكواد (افتراضي 60s / 0.5s)
+    /hspamstop                        إيقاف سبام الحجز
+    /spamstop                         إيقاف كل السبام (صداقة + دعوات + حجز)
     /spamstatus                       حالة الخدمة والحسابات
-    /spamset <url> <key>              ربط الاستضافة (يتحقق منها قبل الحفظ)
+    /spamset <url> <key>              ربط الاستضافة (للمالك فقط، يتحقق منها قبل الحفظ)
     /spamset                          عرض الربط الحالي
     /spamhelp                         المساعدة
 """
@@ -31,7 +34,7 @@ _HERE = os.path.dirname(os.path.abspath(__file__))
 CONFIG_FILE = os.path.join(_HERE, "MASJON_spam_api.json")
 
 COMMANDS = (
-    "/fspam", "/fspamstop", "/ispam", "/ispamstop",
+    "/fspam", "/fspamstop", "/ispam", "/ispamstop", "/hspam", "/hspamstop",
     "/spamstatus", "/spamstop", "/spamset", "/spamhelp", "/spam",
 )
 
@@ -191,41 +194,71 @@ def _usage_ispam():
     ])
 
 
-def _usage_spam():
+def _usage_hspam():
     return "\n".join([
-        TH.title("السبام الكامل (صداقة + دعوات)", "🔥", TH.AMBER),
-        TH.item("/spam <uid> [المدة] [الفاصل]", "سبام طلبات الصداقة + دعوات السكواد مع بعض (افتراضي 60s / 1s)", cmd_color=TH.GOLD),
+        TH.title("سبام الحجز (طلبات الانضمام للسكواد)", "🎯", TH.CYAN),
+        TH.item("/hspam <uid> [المدة] [الفاصل]", "طلبات انضمام (حجز) للسكواد (افتراضي 60s / 0.5s)", cmd_color=TH.GOLD),
+        TH.item("/hspamstop", "إيقاف سبام الحجز", cmd_color=TH.GOLD),
+        TH.note("مثال: /hspam 123456789 2m 0.5"),
+    ])
+
+
+def _usage_spam(is_owner=True):
+    lines = [
+        TH.title("السبام الكامل (صداقة + دعوات + حجز)" if is_owner else "السبام (دعوات + حجز)", "🔥", TH.AMBER),
+        TH.item("/spam <uid> [المدة] [الفاصل]",
+                ("سبام طلبات الصداقة + دعوات السكواد + الحجز مع بعض (افتراضي 60s / 1s)"
+                 if is_owner else "دعوات السكواد + الحجز مع بعض (بدون طلبات صداقة — خاصة بالمالك)"),
+                cmd_color=TH.GOLD),
+        TH.item("/hspam <uid> [المدة] [الفاصل]", "سبام الحجز فقط: طلبات انضمام للسكواد", cmd_color=TH.GOLD),
+        TH.item("/hspamstop", "إيقاف سبام الحجز", cmd_color=TH.GOLD),
         TH.item("/spamstop", "إيقاف كل السبام", cmd_color=TH.GOLD),
         TH.item("/spamstatus", "حالة الخدمة والجوبات", cmd_color=TH.GOLD),
         TH.note("مثال: /spam 123456789 2m 1"),
-        TH.note("لأمر واحد فقط: /fspam (صداقة) ولا /ispam (دعوات)"),
-    ])
+    ]
+    if is_owner:
+        lines.append(TH.note("لأمر واحد فقط: /fspam (صداقة) │ /ispam (دعوات) │ /hspam (حجز)"))
+    else:
+        lines.append(TH.note("كأدمن: سبام الصداقة (/fspam) وربط الاستضافة (/spamset) خاصين بالمالك."))
+    return "\n".join(lines)
 
 
-def _usage_help():
-    return "\n".join([
-        TH.title("السبام (للمالك فقط)", "🔥", TH.AMBER),
-        TH.item("/spam <uid> [المدة] [الفاصل]", "صداقة + دعوات سكواد مع بعض", cmd_color=TH.GOLD),
+def _usage_help(is_owner=True):
+    lines = [
+        TH.title("السبام (للمالك والأدمنز)" if not is_owner else "السبام (للمالك)", "🔥", TH.AMBER),
+        TH.item("/spam <uid> [المدة] [الفاصل]",
+                "صداقة + دعوات + حجز" if is_owner else "دعوات + حجز (بدون صداقة)", cmd_color=TH.GOLD),
+        TH.item("/hspam <uid> [المدة] [الفاصل]", "سبام الحجز (طلبات انضمام للسكواد)", cmd_color=TH.GOLD),
+        TH.item("/hspamstop", "إيقاف سبام الحجز", cmd_color=TH.GOLD),
         TH.item("/spamstop", "إيقاف كل السبام", cmd_color=TH.GOLD),
-        TH.item("/fspam <uid> [المدة]", "سبام طلبات الصداقة فقط", cmd_color=TH.GOLD),
-        TH.item("/fspamstop", "إيقاف سبام الصداقة", cmd_color=TH.GOLD),
         TH.item("/ispam <uid> [المدة] [الفاصل]", "سبام دعوات السكواد فقط", cmd_color=TH.GOLD),
         TH.item("/ispamstop", "إيقاف سبام الدعوات", cmd_color=TH.GOLD),
         TH.item("/spamstatus", "حالة الخدمة والحسابات", cmd_color=TH.GOLD),
-        TH.item("/spamset <url> <key>", "ربط استضافة السبام", cmd_color=TH.GOLD),
-        TH.footer(TH.AMBER, 18),
-    ])
+    ]
+    if is_owner:
+        lines += [
+            TH.item("/fspam <uid> [المدة]", "سبام طلبات الصداقة فقط", cmd_color=TH.GOLD),
+            TH.item("/fspamstop", "إيقاف سبام الصداقة", cmd_color=TH.GOLD),
+            TH.item("/spamset <url> <key>", "ربط استضافة السبام", cmd_color=TH.GOLD),
+        ]
+    else:
+        lines.append(TH.note("أوامر طلبات الصداقة (/fspam) وربط الاستضافة (/spamset) خاصة بالمالك فقط."))
+    lines.append(TH.footer(TH.AMBER, 18))
+    return "\n".join(lines)
 
 
 def _status_text(st):
     f = st.get("friend") or {}
     i = st.get("invite") or {}
+    j = st.get("joinspam") or {}
     total = int(st.get("accounts_total") or 0)
+    jtotal = int(st.get("join_accounts_total") or j.get("accounts") or 0)
     lines = [
         TH.title("حالة السبام", "⚡", TH.AMBER),
         TH.bullet(f"الخدمة: متصلة ✅ ({st.get('service', 'MASJON SPAM API')} v{st.get('version', '?')})",
                   mark="◆", mark_color=TH.GREEN),
-        TH.bullet(f"الحسابات الكلية: {total}", mark="◆", mark_color=TH.CYAN),
+        TH.bullet(f"الحسابات الكلية: {total}" + (f" (+{jtotal} للحجز)" if jtotal else ""),
+                  mark="◆", mark_color=TH.CYAN),
     ]
     if f.get("enabled"):
         lines.append(TH.bullet(
@@ -257,8 +290,25 @@ def _status_text(st):
                                    color=TH.AMBER, mark="⚠", mark_color=TH.AMBER))
     else:
         lines.append(TH.bullet("سبام الدعوات 📨: معطّل", color=TH.MUTED, mark="◆", mark_color=TH.MUTED))
+    if j.get("enabled"):
+        lines.append(TH.bullet(
+            f"سبام الحجز 🎯: حسابات {j.get('accounts', 0)} │ جلسات أونلاين {j.get('online_sessions', 0)}"
+            f" │ جوبات خدامة {j.get('active_jobs', 0)}", mark="◆", mark_color=TH.CYAN))
+        if j.get("current_job_id"):
+            lines.append(TH.bullet(
+                f"جوب الحجز الحالي: {j.get('current_target', '?')} │ مرسل {j.get('sent', 0)}"
+                f" │ مؤكد {j.get('acked', 0)}", color=TH.MUTED, mark="•", mark_color=TH.CYAN))
+        jerrs = j.get("errors") or {}
+        if jerrs:
+            top = sorted(jerrs.items(), key=lambda kv: -int(kv[1] or 0))[:2]
+            lines.append(TH.bullet("أخطاء الحجز: " + " │ ".join(f"{k} ×{v}" for k, v in top),
+                                   color=TH.AMBER, mark="⚠", mark_color=TH.AMBER))
+    else:
+        lines.append(TH.bullet("سبام الحجز 🎯: معطّل", color=TH.MUTED, mark="◆", mark_color=TH.MUTED))
     jobs = st.get("jobs") or {}
-    lines.append(TH.item("جوبات خدامة", f"صداقة {jobs.get('friend_active', 0)} │ دعوات {jobs.get('invite_active', 0)}"))
+    lines.append(TH.item("جوبات خدامة",
+                         f"صداقة {jobs.get('friend_active', 0)} │ دعوات {jobs.get('invite_active', 0)}"
+                         f" │ حجز {jobs.get('joinspam_active', 0)}"))
     lines.append(TH.footer(TH.AMBER, 18))
     return "\n".join(lines)
 
@@ -266,22 +316,28 @@ def _status_text(st):
 async def _stop_both(reply):
     r1 = await api_request("POST", "/api/friend/stop", {})
     r2 = await api_request("POST", "/api/invite/stop", {})
-    bad = [r for r in (r1, r2) if not r.get("ok")]
-    if bad and not (r1.get("ok") or r2.get("ok")):
+    r3 = await api_request("POST", "/api/joinspam/stop", {})
+    bad = [r for r in (r1, r2, r3) if not r.get("ok")]
+    if bad and not any(r.get("ok") for r in (r1, r2, r3)):
         await reply(TH.err(_err_text(bad[0])))
         return
     n1 = int(r1.get("count") or len(r1.get("stopped") or [])) if r1.get("ok") else 0
     n2 = int(r2.get("count") or len(r2.get("stopped") or [])) if r2.get("ok") else 0
-    await reply("\n".join([
+    n3 = int(r3.get("count") or len(r3.get("stopped") or [])) if r3.get("ok") else 0
+    lines = [
         TH.title("إيقاف السبام", "🛑", TH.AMBER),
-        TH.ok(f"توقفوا: صداقة {n1} │ دعوات {n2}"),
-    ]))
+        TH.ok(f"توقفوا: صداقة {n1} │ دعوات {n2} │ حجز {n3}"),
+    ]
+    for label, r in (("الصداقة", r1), ("الدعوات", r2), ("الحجز", r3)):
+        if not r.get("ok"):
+            lines.append(TH.bullet(f"تعذّر إيقاف {label}: {_err_text(r)}", mark="⚠", mark_color=TH.AMBER))
+    await reply("\n".join(lines))
 
 
 # ─────────────────────────────────────────────
 #  الأوامر
 # ─────────────────────────────────────────────
-async def handle_command(text, reply):
+async def handle_command(text, reply, is_owner=True):
     raw = (text or "").strip()
     parts = raw.split()
     if not parts:
@@ -290,9 +346,17 @@ async def handle_command(text, reply):
     args = parts[1:]
     log = lambda m: print(f"[SPAM-CMD] {m}", flush=True)
 
+    # ── قيود الأدمنز: إرسال طلبات الصداقة وربط الاستضافة للمالك فقط ──
+    if not is_owner and cmd in ("/spamset", "/fspam"):
+        if cmd == "/spamset":
+            await reply(TH.err("ربط الاستضافة (/spamset) خاص بالمالك فقط."))
+        else:
+            await reply(TH.err("سبام الصداقة (إرسال طلبات صداقة) خاص بالمالك فقط."))
+        return
+
     # ── /spamhelp ──
     if cmd == "/spamhelp":
-        await reply(_usage_help())
+        await reply(_usage_help(is_owner))
         return
 
     # ── /spamset ──
@@ -351,21 +415,22 @@ async def handle_command(text, reply):
         await _stop_both(reply)
         return
 
-    # ── /spam : صداقة + دعوات سكواد مع بعض ──
+    # ── /spam : صداقة + دعوات + حجز مع بعض (للأدمن: دعوات + حجز فقط) ──
     if cmd == "/spam":
         if not args or not args[0].isdigit():
-            await reply(_usage_spam())
+            await reply(_usage_spam(is_owner))
             return
         target = args[0].strip()
         dur = 60.0
         interval = 1.0
+        interval_given = len(args) > 2
         if len(args) > 1:
             pd = parse_duration(args[1])
             if not pd:
                 await reply(TH.err("المدة ما فهمناهاش. مثال: 60s / 2m / 1h"))
                 return
             dur = float(pd[0])
-        if len(args) > 2:
+        if interval_given:
             try:
                 interval = float(args[2].replace(",", "."))
             except Exception:
@@ -374,31 +439,42 @@ async def handle_command(text, reply):
                 await reply(TH.err("الفاصل لازم يكون رقم موجب بالثواني (مثال: 1 ولا 0.5)."))
                 return
             interval = max(0.2, min(interval, 60.0))
-        log(f"spam both start target={target} dur={dur} interval={interval}")
-        fres = await api_request("POST", "/api/friend/start", {"uid": target, "duration": dur})
+        join_payload = {"uid": target, "duration": dur}
+        if interval_given:
+            join_payload["interval"] = interval
+        log(f"spam start target={target} dur={dur} interval={interval} owner={is_owner}")
+        fres = {"ok": True, "skipped": True}
+        if is_owner:
+            fres = await api_request("POST", "/api/friend/start", {"uid": target, "duration": dur})
         ires = await api_request("POST", "/api/invite/start",
                                  {"uid": target, "duration": dur, "interval": interval})
-        f_ok = bool(fres.get("ok"))
+        jres = await api_request("POST", "/api/joinspam/start", join_payload)
+        f_ok = bool(fres.get("ok")) if is_owner else None
         i_ok = bool(ires.get("ok"))
-        title = "السبام الكامل: صداقة + دعوات"
-        if not f_ok and not i_ok:
-            await reply("\n".join([
-                TH.title(title, "🔥", TH.AMBER),
-                TH.err("فشل بدء السبام:"),
-                TH.bullet("👥 الصداقة: " + _err_text(fres), mark="✖", mark_color=TH.RED),
-                TH.bullet("📨 الدعوات: " + _err_text(ires), mark="✖", mark_color=TH.RED),
-            ]))
+        j_ok = bool(jres.get("ok"))
+        attempted = [bool(i_ok), bool(j_ok)] + ([bool(f_ok)] if is_owner else [])
+        title = ("السبام الكامل: صداقة + دعوات + حجز" if is_owner else "السبام: دعوات + حجز")
+        if not any(attempted):
+            err_lines = [TH.title(title, "🔥", TH.AMBER), TH.err("فشل بدء السبام:")]
+            if is_owner:
+                err_lines.append(TH.bullet("👥 الصداقة: " + _err_text(fres), mark="✖", mark_color=TH.RED))
+            err_lines.append(TH.bullet("📨 الدعوات: " + _err_text(ires), mark="✖", mark_color=TH.RED))
+            err_lines.append(TH.bullet("🎯 الحجز: " + _err_text(jres), mark="✖", mark_color=TH.RED))
+            await reply("\n".join(err_lines))
             return
         lines = [TH.title(title, "🔥", TH.AMBER)]
-        if f_ok:
-            lines.append(TH.bullet(
-                f"👥 سبام الصداقة: بدا ✅ │ حسابات {fres.get('accounts', '?')} │ {fmt_duration(fres.get('duration') or dur)}",
-                mark="◆", mark_color=TH.GREEN))
-            if fres.get("already_running"):
-                lines.append(TH.note("كان سبام صداقة خدام من قبل على نفس الهدف."))
+        if is_owner:
+            if f_ok:
+                lines.append(TH.bullet(
+                    f"👥 سبام الصداقة: بدا ✅ │ حسابات {fres.get('accounts', '?')} │ {fmt_duration(fres.get('duration') or dur)}",
+                    mark="◆", mark_color=TH.GREEN))
+                if fres.get("already_running"):
+                    lines.append(TH.note("كان سبام صداقة خدام من قبل على نفس الهدف."))
+            else:
+                lines.append(TH.bullet("👥 سبام الصداقة: " + _err_text(fres),
+                                       mark="✖", mark_color=TH.AMBER))
         else:
-            lines.append(TH.bullet("👥 سبام الصداقة: " + _err_text(fres),
-                                   mark="✖", mark_color=TH.AMBER))
+            lines.append(TH.note("كأدمن: سبام الصداقة معطّل (إرسال طلبات الصداقة خاص بالمالك)."))
         if i_ok:
             lines.append(TH.bullet(
                 f"📨 سبام الدعوات: بدا ✅ │ حسابات {ires.get('accounts', '?')} │ {fmt_duration(ires.get('duration') or dur)} │ فاصل {ires.get('interval', interval)}s",
@@ -407,6 +483,15 @@ async def handle_command(text, reply):
                 lines.append(TH.note("كان سبام دعوات خدام من قبل على نفس الهدف."))
         else:
             lines.append(TH.bullet("📨 سبام الدعوات: " + _err_text(ires),
+                                   mark="✖", mark_color=TH.AMBER))
+        if j_ok:
+            lines.append(TH.bullet(
+                f"🎯 سبام الحجز: بدا ✅ │ حسابات {jres.get('accounts', '?')} │ {fmt_duration(jres.get('duration') or dur)} │ فاصل {jres.get('interval', 0.5)}s",
+                mark="◆", mark_color=TH.GREEN))
+            if jres.get("already_running"):
+                lines.append(TH.note("كان سبام حجز خدام من قبل على نفس الهدف."))
+        else:
+            lines.append(TH.bullet("🎯 سبام الحجز: " + _err_text(jres),
                                    mark="✖", mark_color=TH.AMBER))
         lines.append(TH.note("للإيقاف: /spamstop │ الحالة: /spamstatus"))
         await reply("\n".join(lines))
@@ -509,4 +594,61 @@ async def handle_command(text, reply):
             await reply(TH.ok(f"توقف سبام الدعوات ({n} جوب)."))
         else:
             await reply(TH.info("ما كانش سبام دعوات خدام دوك."))
+        return
+
+    # ── /hspam : سبام الحجز (طلبات انضمام للسكواد) ──
+    if cmd == "/hspam":
+        if not args or not args[0].isdigit():
+            await reply(_usage_hspam())
+            return
+        target = args[0].strip()
+        dur = 60.0
+        interval = None
+        if len(args) > 1:
+            pd = parse_duration(args[1])
+            if not pd:
+                await reply(TH.err("المدة ما فهمناهاش. مثال: 60s / 2m / 1h"))
+                return
+            dur = float(pd[0])
+        if len(args) > 2:
+            try:
+                interval = float(args[2].replace(",", "."))
+            except Exception:
+                interval = -1.0
+            if interval <= 0:
+                await reply(TH.err("الفاصل لازم يكون رقم موجب بالثواني (مثال: 0.5 ولا 1)."))
+                return
+            interval = max(0.2, min(interval, 60.0))
+        payload = {"uid": target, "duration": dur}
+        if interval is not None:
+            payload["interval"] = interval
+        log(f"hspam start target={target} dur={dur} interval={interval} owner={is_owner}")
+        res = await api_request("POST", "/api/joinspam/start", payload)
+        if not res.get("ok"):
+            await reply(TH.err(_err_text(res)))
+            return
+        lines = [
+            TH.title("سبام الحجز (طلبات الانضمام للسكواد)", "🎯", TH.CYAN),
+            TH.ok(f"بدا السبام على الإيدي {target}"),
+            TH.item("الحسابات", str(res.get("accounts", "?"))),
+            TH.item("المدة", fmt_duration(res.get("duration") or dur)),
+            TH.item("الفاصل", f"{res.get('interval', interval or 0.5)}s"),
+        ]
+        if res.get("already_running"):
+            lines.insert(1, TH.warn("كاين سبام حجز خدام من قبل على نفس الهدف."))
+        lines.append(TH.note("للإيقاف: /hspamstop ولا /spamstop"))
+        await reply("\n".join(lines))
+        return
+
+    # ── /hspamstop ──
+    if cmd == "/hspamstop":
+        res = await api_request("POST", "/api/joinspam/stop", {})
+        if not res.get("ok"):
+            await reply(TH.err(_err_text(res)))
+            return
+        n = int(res.get("count") or len(res.get("stopped") or []))
+        if n:
+            await reply(TH.ok(f"توقف سبام الحجز ({n} جوب)."))
+        else:
+            await reply(TH.info("ما كانش سبام حجز خدام دوك."))
         return

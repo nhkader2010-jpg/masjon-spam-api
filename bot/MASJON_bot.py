@@ -148,6 +148,52 @@ def admin_honorific(check_uid):
     gender = ADMIN_UIDS.get(str(check_uid), "male")
     return "أستاذتي" if gender == "female" else "أستاذي"
 
+
+# ── أدمنز البوت (يضيفهم المالك بأمر /addadmin) — يستعملون السبام واللاغ فقط ──
+BOT_ADMIN_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "MASJON_admins.json")
+
+
+def _load_bot_admins():
+    out = set()
+    try:
+        if os.path.exists(BOT_ADMIN_FILE):
+            with open(BOT_ADMIN_FILE, "r", encoding="utf-8") as _f:
+                data = json.load(_f)
+            items = data.get("admins") if isinstance(data, dict) else data
+            if isinstance(items, list):
+                for it in items:
+                    u = str(it.get("uid") if isinstance(it, dict) else it).strip()
+                    if u.isdigit() and u != OWNER_UID:
+                        out.add(u)
+    except Exception as e:
+        _chat_log(f"admins load error: {e!r}")
+    # بذرة اختيارية من متغير البيئة (مفصولة بفواصل) — تفيد بعد إعادة النشر
+    env_raw = os.environ.get("MASJON_BOT_ADMINS") or os.environ.get("BOT_ADMIN_UIDS") or ""
+    for part in env_raw.replace(";", ",").replace(" ", ",").split(","):
+        u = part.strip()
+        if u.isdigit() and u != OWNER_UID:
+            out.add(u)
+    return out
+
+
+BOT_ADMINS = _load_bot_admins()
+
+
+def _save_bot_admins():
+    path = BOT_ADMIN_FILE + ".tmp"
+    with open(path, "w", encoding="utf-8") as _f:
+        json.dump({"admins": sorted(BOT_ADMINS)}, _f, ensure_ascii=False, indent=2)
+    os.replace(path, BOT_ADMIN_FILE)
+
+
+def is_owner_uid(check_uid):
+    return str(check_uid).strip() == OWNER_UID
+
+
+def is_bot_admin(check_uid):
+    u = str(check_uid).strip()
+    return u == OWNER_UID or u in BOT_ADMINS
+
 pending_ghost_future = None
 ghost_team_id = None
 ghost_squad_code = None
@@ -1597,20 +1643,24 @@ async def TcPChaT(ip, port, AutHToKen, key, iv, ready_event, region,
                             TH.item("/add <uid> [مدة]", "طلب صداقة (30m / 2h / 3d)"),
                             TH.item("/remove <uid>", "حذف صديق"),
                             TH.item("/added", "الأصدقاء المضافين"),
-                            TH.item("/lag <كود/uid> [مدة]", "لاغ سكواد / متابعة لاعب"),
-                            TH.item("/lagstop", "إيقاف اللاغ"),
-                            TH.item("/lagmsg", "رسائل اللاغ"),
+                            TH.item("/addadmin <uid>", "إضافة أدمن (يستعمل السبام واللاغ)"),
+                            TH.item("/deladmin <uid>", "حذف أدمن"),
+                            TH.item("/admins", "قائمة الأدمنز"),
                             TH.footer(TH.VIOLET, 14),
                         )
 
                         h_spam = TH.msg(
-                            TH.section("السبام", icon="🔥", color=TH.RED),
-                            TH.item("/spam <uid> [مدة]", "سبام صداقة + دعوات مع بعض"),
-                            TH.item("/fspam <uid> [مدة]", "سبام الصداقة فقط"),
+                            TH.section("السبام واللاغ (للمالك والأدمنز)", icon="🔥", color=TH.RED),
+                            TH.item("/spam <uid> [مدة]", "سبام صداقة + دعوات + حجز (للأدمن: دعوات + حجز)"),
+                            TH.item("/fspam <uid> [مدة]", "سبام الصداقة فقط (للمالك)"),
                             TH.item("/ispam <uid> [مدة]", "سبام الدعوات فقط"),
+                            TH.item("/hspam <uid> [مدة]", "سبام الحجز (طلبات الانضمام للسكواد)"),
+                            TH.item("/lag <كود/uid> [مدة]", "لاغ سكواد / متابعة لاعب"),
+                            TH.item("/lagstop", "إيقاف اللاغ"),
+                            TH.item("/lagmsg", "رسائل اللاغ"),
                             TH.item("/spamstop", "إيقاف كل السبام"),
                             TH.item("/spamstatus", "حالة السبام"),
-                            TH.item("/spamset <url> <key>", "ربط الاستضافة"),
+                            TH.item("/spamset <url> <key>", "ربط الاستضافة (للمالك)"),
                             TH.footer(TH.RED, 14),
                         )
 
@@ -1623,8 +1673,10 @@ async def TcPChaT(ip, port, AutHToKen, key, iv, ready_event, region,
                         )
 
                         _help_pages = [h_user, h5]
-                        if str(uid) == OWNER_UID:
+                        if is_owner_uid(uid):
                             _help_pages = [h_user, h_owner, h_spam, h5]
+                        elif uid in BOT_ADMINS:
+                            _help_pages = [h_user, h_spam, h5]
                         for m in _help_pages:
                             try:
                                 await safe_send_message(XX, m, uid, chat_id, key, iv)
@@ -1632,6 +1684,69 @@ async def TcPChaT(ip, port, AutHToKen, key, iv, ready_event, region,
                             except Exception:
                                 pass
 
+
+                    # ═══════════════════════════════════════════════
+                    # إدارة الأدمنز (المالك فقط): /addadmin /deladmin /admins
+                    # ═══════════════════════════════════════════════
+                    elif inPuTMsG.strip().split()[:1] and inPuTMsG.strip().split()[0].lower().split("@")[0] in (
+                            '/addadmin', '/deladmin', '/admins', '/adminlist'):
+                        _admin_cmd = inPuTMsG.strip().split()[0].lower().split("@")[0]
+                        _admin_args = inPuTMsG.strip().split()[1:]
+                        async def _admin_reply(_text, _XX=XX, _uid=uid, _cid=chat_id):
+                            await safe_send_message(_XX, _text, _uid, _cid, key, iv)
+                        if not is_owner_uid(uid):
+                            _chat_log("admin mgmt denied (not owner)")
+                            asyncio.create_task(_admin_reply(TH.err("هذا الأمر خاص بالمالك فقط.")))
+                        elif _admin_cmd in ('/admins', '/adminlist'):
+                            _lines = [TH.title("أدمنز البوت", "🛡️", TH.VIOLET),
+                                      TH.bullet(f"المالك: {OWNER_UID}", mark="◆", mark_color=TH.GOLD)]
+                            if BOT_ADMINS:
+                                for _u in sorted(BOT_ADMINS):
+                                    _lines.append(TH.bullet(_u, mark="◆", mark_color=TH.CYAN))
+                            else:
+                                _lines.append(TH.note("ما كاين حتى أدمن مضاف."))
+                            _lines.append(TH.note("الأدمنز يقدرو يستعملو السبام واللاغ فقط (بلا /on /off وطلبات الصداقة)."))
+                            asyncio.create_task(_admin_reply("\n".join(_lines)))
+                        else:
+                            _tgt = _admin_args[0].strip() if _admin_args else ""
+                            if not _tgt.isdigit():
+                                _txt = TH.err(f"الطريقة: {_admin_cmd} <uid>")
+                                asyncio.create_task(_admin_reply(_txt))
+                            elif _tgt == OWNER_UID:
+                                asyncio.create_task(_admin_reply(TH.info("المالك ما يحتاجش يزاد أدمن 😄")))
+                            elif _admin_cmd == '/addadmin':
+                                if _tgt in BOT_ADMINS:
+                                    asyncio.create_task(_admin_reply(TH.info(f"الأدمن {_tgt} مضاف من قبل.")))
+                                else:
+                                    BOT_ADMINS.add(_tgt)
+                                    try:
+                                        _save_bot_admins()
+                                        _chat_log(f"admin added: {_tgt}")
+                                        asyncio.create_task(_admin_reply("\n".join([
+                                            TH.title("إضافة أدمن", "🛡️", TH.VIOLET),
+                                            TH.ok(f"تزاد أدمن: {_tgt}"),
+                                            TH.note("يقدر يستعمل السبام (دعوات + حجز) واللاغ. ممنوع من /on /off وطلبات الصداقة."),
+                                        ])))
+                                    except Exception as _e:
+                                        BOT_ADMINS.discard(_tgt)
+                                        _chat_log(f"admin save error: {_e!r}")
+                                        asyncio.create_task(_admin_reply(TH.err("ما قدرناش نحفظو الأدمن.")))
+                            else:
+                                if _tgt not in BOT_ADMINS:
+                                    asyncio.create_task(_admin_reply(TH.info(f"الأدمن {_tgt} ماشي في القائمة.")))
+                                else:
+                                    BOT_ADMINS.discard(_tgt)
+                                    try:
+                                        _save_bot_admins()
+                                        _chat_log(f"admin removed: {_tgt}")
+                                        asyncio.create_task(_admin_reply("\n".join([
+                                            TH.title("حذف أدمن", "🛡️", TH.VIOLET),
+                                            TH.ok(f"تحيد الأدمن: {_tgt}"),
+                                        ])))
+                                    except Exception as _e:
+                                        BOT_ADMINS.add(_tgt)
+                                        _chat_log(f"admin save error: {_e!r}")
+                                        asyncio.create_task(_admin_reply(TH.err("ما قدرناش نحفظو التغيير.")))
 
                     # ═══════════════════════════════════════════════
                     # الأصدقاء (المالك فقط): /add /remove /added
@@ -1657,45 +1772,47 @@ async def TcPChaT(ip, port, AutHToKen, key, iv, ready_event, region,
                         asyncio.create_task(_run_friends())
 
                     # ═══════════════════════════════════════════════
-                    # السبام (للمالك فقط): /fspam /ispam /spamstatus /spamset ...
+                    # السبام (المالك والأدمنز): /spam /hspam /ispam /fspam(مالك) ...
                     # ═══════════════════════════════════════════════
-                    elif inPuTMsG.strip().split()[:1] and inPuTMsG.strip().split()[0].lower() in MASJON_spamc.COMMANDS:
+                    elif inPuTMsG.strip().split()[:1] and inPuTMsG.strip().split()[0].lower().split("@")[0] in MASJON_spamc.COMMANDS:
                         _chat_log("-> spam branch")
+                        _spam_cmd_head = inPuTMsG.strip().split()[0].lower().split("@")[0]
                         async def _spam_reply(_text, _XX=XX, _uid=uid, _cid=chat_id):
                             await safe_send_message(_XX, _text, _uid, _cid, key, iv)
-                        if str(uid) != "8072464210":
-                            _chat_log("spam command denied (not owner)")
+                        if not is_bot_admin(uid):
+                            _chat_log("spam command denied (not admin)")
                             async def _spam_deny(_reply=_spam_reply):
                                 try:
-                                    await _reply(TH.err("هذا الأمر خاص بالمالك فقط."))
+                                    await _reply(TH.err("هذا الأمر خاص بالمالك والأدمنز فقط."))
                                 except Exception:
                                     pass
                             asyncio.create_task(_spam_deny())
                         else:
-                            async def _run_spam(_msg=msg_raw, _reply=_spam_reply):
+                            _spam_is_owner = is_owner_uid(uid)
+                            async def _run_spam(_msg=msg_raw, _reply=_spam_reply, _own=_spam_is_owner):
                                 try:
-                                    await MASJON_spamc.handle_command(_msg, _reply)
+                                    await MASJON_spamc.handle_command(_msg, _reply, _own)
                                 except Exception as e:
                                     _chat_log(f"spam cmd error: {e!r}")
                                     await _reply(TH.err("صرا مشكل في أمر السبام."))
                             asyncio.create_task(_run_spam())
 
                     # ═══════════════════════════════════════════════
-                    # اللاغ (للمالك فقط): /lag <team_code> [المدة]  /lagstop  /lagstatus  /lagmsg
+                    # اللاغ (المالك والأدمنز): /lag <team_code> [المدة]  /lagstop  /lagstatus  /lagmsg
                     # ═══════════════════════════════════════════════
-                    elif inPuTMsG.strip().split()[:1] and inPuTMsG.strip().split()[0].lower() in (
+                    elif inPuTMsG.strip().split()[:1] and inPuTMsG.strip().split()[0].lower().split("@")[0] in (
                             '/lag', '/lagid', '/laguid', '/lagfollow', '/lagstop', '/unlag', '/stoplag',
                             '/lagstatus', '/laginfo', '/lagmsg', '/lagmessages'):
                         _chat_log("-> lag branch")
                         desktop_note = ""
                         async def _lag_reply(_text, _XX=XX, _uid=uid, _cid=chat_id):
                             await safe_send_message(_XX, _text, _uid, _cid, key, iv)
-                        if str(uid) != "8072464210":
-                            # أوامر اللاغ خاصة بالمالك فقط
-                            _chat_log("lag command denied (not owner)")
+                        if not is_bot_admin(uid):
+                            # أوامر اللاغ خاصة بالمالك والأدمنز فقط
+                            _chat_log("lag command denied (not admin)")
                             async def _lag_deny(_reply=_lag_reply):
                                 try:
-                                    await _reply(TH.err("هذا الأمر خاص بالمالك فقط."))
+                                    await _reply(TH.err("هذا الأمر خاص بالمالك والأدمنز فقط."))
                                 except Exception:
                                     pass
                             asyncio.create_task(_lag_deny())

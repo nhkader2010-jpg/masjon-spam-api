@@ -959,6 +959,8 @@ class MusicPlayer:
         self.bot_uid: Optional[int] = None
         self.room_id: Optional[str] = None
         self.squad_id = None
+        self.voice_uid = None          # معرف الصوت الفعلي (قد يختلف بصفر بادئ عند نفس الـ edge)
+        self.voice_edge: Optional[str] = None
         self.udp: Optional[VoiceUDP] = None
         self.voice_task: Optional[asyncio.Task] = None
         self._ready: Optional[asyncio.Event] = None
@@ -1058,6 +1060,8 @@ class MusicPlayer:
             except BaseException:
                 pass
         self.voice_task = None
+        self.voice_uid = None
+        self.voice_edge = None
 
     @staticmethod
     def _parse_edge(edge: str):
@@ -1071,7 +1075,7 @@ class MusicPlayer:
         """نتأكدو واش البوت دخل للغرفة الصحيحة: إما سمعنا صوت لاعب آخر (UDP 0x41)
         ولا وصلنا type 36 فيه لاعب غير البوت. على الـ edge الغالط الغرفة تبان فارغة
         (كانو يوصل غير type 9 وtype 36 فيه البوت وحدو)."""
-        uid_s = str(bot_uid or "")
+        uid_s = str(self.voice_uid or bot_uid or "")
         end = time.monotonic() + wait
         while True:
             udp = self.udp
@@ -1091,6 +1095,14 @@ class MusicPlayer:
             if time.monotonic() >= end:
                 return False
             await asyncio.sleep(0.1)
+
+    async def _prepare_voice_identity(self, edge: str):
+        """نختارو معرف صوت فريد على نفس الـ edge: البوت الأصلي ياخذ uid العادي،
+        وأي غرفة ثانية على نفس الـ edge تاخذ نفس الرقم بصفر بادئ (session مختلف)
+        باش ما يطيحش صوت الغرفة القديمة. الـ edge يعتبر الـ uid نص مختلف = session جديد."""
+        async with _get_voice_uid_lock():
+            self.voice_edge = edge
+            self.voice_uid = _alloc_voice_uid(edge, self.bot_uid, me=self)
 
     async def ensure_voice(self) -> bool:
         if self.voice_running:
@@ -1133,11 +1145,12 @@ class MusicPlayer:
                 ip, port = self._parse_edge(edge)
                 if not ip or not port:
                     continue
-                _log(f"Voice trying edge {ip}:{port} room={self.room_id} uid={self.bot_uid}")
+                await self._prepare_voice_identity(f"{ip}:{port}")
+                _log(f"Voice trying edge {ip}:{port} room={self.room_id} uid={self.voice_uid}")
                 self._last_events = []
                 self._ready = asyncio.Event()
                 self.voice_task = asyncio.create_task(
-                    self._run_voice_session(ip, port, self.room_id, self.bot_uid, self._ready)
+                    self._run_voice_session(ip, port, self.room_id, self.voice_uid, self._ready)
                 )
                 try:
                     await asyncio.wait_for(self._ready.wait(), 20)
@@ -1159,11 +1172,12 @@ class MusicPlayer:
             fallback = candidates[0]
             ip, port = self._parse_edge(fallback)
             if ip and port:
-                _log(f"Voice no peers on any edge; staying on game edge {fallback}")
+                await self._prepare_voice_identity(f"{ip}:{port}")
+                _log(f"Voice no peers on any edge; staying on game edge {fallback} uid={self.voice_uid}")
                 self._last_events = []
                 self._ready = asyncio.Event()
                 self.voice_task = asyncio.create_task(
-                    self._run_voice_session(ip, port, self.room_id, self.bot_uid, self._ready)
+                    self._run_voice_session(ip, port, self.room_id, self.voice_uid, self._ready)
                 )
                 try:
                     await asyncio.wait_for(self._ready.wait(), 20)
@@ -2526,6 +2540,38 @@ def _all_sessions() -> List[MusicPlayer]:
             seen.add(id(s))
             out.append(s)
     return out
+
+
+_voice_uid_lock = None
+
+
+def _get_voice_uid_lock():
+    global _voice_uid_lock
+    if _voice_uid_lock is None:
+        _voice_uid_lock = asyncio.Lock()
+    return _voice_uid_lock
+
+
+def _alloc_voice_uid(edge: str, bot_uid, me=None) -> str:
+    base = str(bot_uid).strip() if bot_uid else ""
+    if not base:
+        return base
+    used = set()
+    for s in _all_sessions():
+        if s is me:
+            continue
+        if getattr(s, "voice_edge", None) != edge:
+            continue
+        vu = getattr(s, "voice_uid", None)
+        if vu:
+            used.add(str(vu))
+    if base not in used:
+        return base
+    for k in range(1, 32):
+        cand = ("0" * k) + base
+        if cand not in used:
+            return cand
+    return base
 
 
 def _new_session(room, region, bot_uid, persist=False) -> MusicPlayer:
