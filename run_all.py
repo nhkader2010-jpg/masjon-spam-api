@@ -31,6 +31,7 @@ BOT_DIR = os.path.join(HERE, "bot")
 BOT_SCRIPT = os.path.join(BOT_DIR, "MASJON_bot.py")
 CHAT_LOG = os.path.join(BOT_DIR, "MASJON_chat_log.txt")
 LAG_LOG = os.path.join(BOT_DIR, "MASJON_lag_log.txt")
+MUSIC_LOG = os.path.join(BOT_DIR, "MASJON_music_log.txt")
 
 BOT_ENABLED = str(os.environ.get("BOT_ENABLED", "1")).strip().lower() not in ("0", "false", "no", "off")
 KEEPALIVE_ENABLED = str(os.environ.get("KEEPALIVE_ENABLED", "1")).strip().lower() not in ("0", "false", "no", "off")
@@ -209,6 +210,7 @@ async def _h_bot_status(request):
         "server_time": time.strftime("%Y-%m-%d %H:%M:%S"),
         "chat_log_tail": _tail(CHAT_LOG, 60, 11000),
         "lag_log_tail": _tail(LAG_LOG, 25, 4500),
+        "music_log_tail": _tail(MUSIC_LOG, 80, 10000),
     })
 
 

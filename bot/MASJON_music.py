@@ -1498,7 +1498,9 @@ class MusicPlayer:
             if not self.queue_next or token != self._play_token:
                 return
             nxt = self.queue_next[0]
-            path = await self.download_audio(nxt["url"], title=nxt["title"])
+            # وقت التشغيل المباشر ما نحمّلوش محلياً (yt-dlp محجوب على Render ويستهلك CPU على الفارغ)
+            path = await self.download_audio(nxt["url"], title=nxt["title"],
+                                             allow_local=not bool(_remote_cfg()))
             if path and token == self._play_token:
                 self._next_file = (nxt["id"], path)
             elif path:
@@ -1805,7 +1807,8 @@ class MusicPlayer:
             self._dl_proc = None
 
     async def download_audio(self, url: str, on_progress=None, title: str = "",
-                             use_remote: bool = True, extra_titles=None) -> Optional[str]:
+                             use_remote: bool = True, extra_titles=None,
+                             allow_local: bool = True) -> Optional[str]:
         token = self._play_token
         last_err = ""
         blocked = False
@@ -1822,6 +1825,8 @@ class MusicPlayer:
                 except Exception:
                     pass
                 return path
+            if not allow_local:
+                return None
             _log("السيرفر البديل فشل في التحميل - نجرب التحميل المحلي")
         # 1) الطريق السريع: رابط يوتيوب مباشر قابل للبث ثم تحميل مجزّأ Range
         yt_target = ""
