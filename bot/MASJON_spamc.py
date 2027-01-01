@@ -9,9 +9,10 @@
                                       (للأدمن: دعوات + حجز فقط بلا طلبات صداقة)
     /fspam <uid> [المدة]              سبام طلبات الصداقة فقط (للمالك فقط، افتراضي 60 ثانية)
     /fspamstop                        إيقاف سبام الصداقة
-    /ispam <uid> [المدة] [الفاصل]     سبام دعوات السكواد فقط (افتراضي 60s / 1s)
+    /ispam <uid> [المدة] [الفاصل]     سبام دعوات السكواد فقط (افتراضي 60s / 0.5s)
     /ispamstop                        إيقاف سبام الدعوات
-    /hspam <uid> [المدة] [الفاصل]     سبام الحجز: طلبات انضمام للسكواد (افتراضي 60s / 0.5s)
+    /hspam <uid> [المدة] [الفاصل]     سبام الحجز: طلبات انضمام للسكواد (افتراضي 60s / 0.2s)
+                                      ملاحظة: الحجز يخدم غير كي الهدف قائد سكواد في اللوبي (ماشي داخل مباراة)
     /hspamstop                        إيقاف سبام الحجز
     /spamstop                         إيقاف كل السبام (صداقة + دعوات + حجز)
     /spamstatus                       حالة الخدمة والحسابات
@@ -188,18 +189,19 @@ def _usage_fspam():
 def _usage_ispam():
     return "\n".join([
         TH.title("سبام دعوات السكواد (انضمام لفريق)", "📨", TH.CYAN),
-        TH.item("/ispam <uid> [المدة] [الفاصل]", "دعوات سكواد للهدف (افتراضي 60s / ثانية)", cmd_color=TH.GOLD),
+        TH.item("/ispam <uid> [المدة] [الفاصل]", "دعوات سكواد للهدف (افتراضي 60s / 0.5s)", cmd_color=TH.GOLD),
         TH.item("/ispamstop", "إيقاف سبام الدعوات", cmd_color=TH.GOLD),
-        TH.note("مثال: /ispam 123456789 2m 1"),
+        TH.note("مثال: /ispam 123456789 2m 0.5"),
     ])
 
 
 def _usage_hspam():
     return "\n".join([
         TH.title("سبام الحجز (طلبات الانضمام للسكواد)", "🎯", TH.CYAN),
-        TH.item("/hspam <uid> [المدة] [الفاصل]", "طلبات انضمام (حجز) للسكواد (افتراضي 60s / 0.5s)", cmd_color=TH.GOLD),
+        TH.item("/hspam <uid> [المدة] [الفاصل]", "طلبات انضمام (حجز) للسكواد (افتراضي 60s / 0.2s)", cmd_color=TH.GOLD),
         TH.item("/hspamstop", "إيقاف سبام الحجز", cmd_color=TH.GOLD),
-        TH.note("مثال: /hspam 123456789 2m 0.5"),
+        TH.note("الحجز يخدم غير كي الهدف يكون قائد سكواد في اللوبي (ماشي داخل مباراة)."),
+        TH.note("مثال: /hspam 123456789 2m 0.2"),
     ])
 
 
@@ -207,14 +209,15 @@ def _usage_spam(is_owner=True):
     lines = [
         TH.title("السبام الكامل (صداقة + دعوات + حجز)" if is_owner else "السبام (دعوات + حجز)", "🔥", TH.AMBER),
         TH.item("/spam <uid> [المدة] [الفاصل]",
-                ("سبام طلبات الصداقة + دعوات السكواد + الحجز مع بعض (افتراضي 60s / 1s)"
+                ("سبام طلبات الصداقة + دعوات السكواد + الحجز مع بعض (افتراضي 60s / 0.5s)"
                  if is_owner else "دعوات السكواد + الحجز مع بعض (بدون طلبات صداقة — خاصة بالمالك)"),
                 cmd_color=TH.GOLD),
         TH.item("/hspam <uid> [المدة] [الفاصل]", "سبام الحجز فقط: طلبات انضمام للسكواد", cmd_color=TH.GOLD),
         TH.item("/hspamstop", "إيقاف سبام الحجز", cmd_color=TH.GOLD),
         TH.item("/spamstop", "إيقاف كل السبام", cmd_color=TH.GOLD),
         TH.item("/spamstatus", "حالة الخدمة والجوبات", cmd_color=TH.GOLD),
-        TH.note("مثال: /spam 123456789 2m 1"),
+        TH.note("الحجز يخدم غير كي الهدف يكون قائد سكواد في اللوبي (ماشي داخل مباراة)."),
+        TH.note("مثال: /spam 123456789 2m 0.5"),
     ]
     if is_owner:
         lines.append(TH.note("لأمر واحد فقط: /fspam (صداقة) │ /ispam (دعوات) │ /hspam (حجز)"))
@@ -297,12 +300,18 @@ def _status_text(st):
         if j.get("current_job_id"):
             lines.append(TH.bullet(
                 f"جوب الحجز الحالي: {j.get('current_target', '?')} │ مرسل {j.get('sent', 0)}"
-                f" │ مؤكد {j.get('acked', 0)}", color=TH.MUTED, mark="•", mark_color=TH.CYAN))
-        jerrs = j.get("errors") or {}
-        if jerrs:
-            top = sorted(jerrs.items(), key=lambda kv: -int(kv[1] or 0))[:2]
-            lines.append(TH.bullet("أخطاء الحجز: " + " │ ".join(f"{k} ×{v}" for k, v in top),
+                f" │ مؤكد {j.get('acked', 0)} │ مرفوض {j.get('rejected', 0)}",
+                color=TH.MUTED, mark="•", mark_color=TH.CYAN))
+        ec = j.get("error_codes") or j.get("error_codes_total") or {}
+        if ec:
+            top = sorted(ec.items(), key=lambda kv: -int(kv[1] or 0))[:4]
+            lines.append(TH.bullet("أكواد أخطاء الحجز: " + " │ ".join(f"كود {k} ×{v}" for k, v in top),
                                    color=TH.AMBER, mark="⚠", mark_color=TH.AMBER))
+            if "42" in ec:
+                lines.append(TH.bullet("كود 42 = الهدف ماشي قائد سكواد في اللوبي (ولا داخل مباراة) — الحجز ما يقبلش.",
+                                       color=TH.AMBER, mark="⚠", mark_color=TH.AMBER))
+        if j.get("acked_total"):
+            lines.append(TH.bullet(f"مجموع تأكيدات الحجز: {j.get('acked_total', 0)}", color=TH.MUTED, mark="•", mark_color=TH.CYAN))
     else:
         lines.append(TH.bullet("سبام الحجز 🎯: معطّل", color=TH.MUTED, mark="◆", mark_color=TH.MUTED))
     jobs = st.get("jobs") or {}
@@ -422,7 +431,7 @@ async def handle_command(text, reply, is_owner=True):
             return
         target = args[0].strip()
         dur = 60.0
-        interval = 1.0
+        interval = 0.5
         interval_given = len(args) > 2
         if len(args) > 1:
             pd = parse_duration(args[1])
@@ -486,13 +495,14 @@ async def handle_command(text, reply, is_owner=True):
                                    mark="✖", mark_color=TH.AMBER))
         if j_ok:
             lines.append(TH.bullet(
-                f"🎯 سبام الحجز: بدا ✅ │ حسابات {jres.get('accounts', '?')} │ {fmt_duration(jres.get('duration') or dur)} │ فاصل {jres.get('interval', 0.5)}s",
+                f"🎯 سبام الحجز: بدا ✅ │ حسابات {jres.get('accounts', '?')} │ {fmt_duration(jres.get('duration') or dur)} │ فاصل {jres.get('interval', 0.2)}s",
                 mark="◆", mark_color=TH.GREEN))
             if jres.get("already_running"):
                 lines.append(TH.note("كان سبام حجز خدام من قبل على نفس الهدف."))
         else:
             lines.append(TH.bullet("🎯 سبام الحجز: " + _err_text(jres),
                                    mark="✖", mark_color=TH.AMBER))
+        lines.append(TH.note("الحجز يخدم غير كي الهدف يكون قائد سكواد في اللوبي (ماشي داخل مباراة)."))
         lines.append(TH.note("للإيقاف: /spamstop │ الحالة: /spamstatus"))
         await reply("\n".join(lines))
         return
@@ -548,7 +558,7 @@ async def handle_command(text, reply, is_owner=True):
             return
         target = args[0].strip()
         dur = 60.0
-        interval = 1.0
+        interval = 0.5
         if len(args) > 1:
             pd = parse_duration(args[1])
             if not pd:
@@ -561,7 +571,7 @@ async def handle_command(text, reply, is_owner=True):
             except Exception:
                 interval = -1.0
             if interval <= 0:
-                await reply(TH.err("الفاصل لازم يكون رقم موجب بالثواني (مثال: 1 ولا 0.5)."))
+                await reply(TH.err("الفاصل لازم يكون رقم موجب بالثواني (مثال: 0.5 ولا 1)."))
                 return
             interval = max(0.2, min(interval, 60.0))
         log(f"ispam start target={target} dur={dur} interval={interval}")
@@ -632,10 +642,11 @@ async def handle_command(text, reply, is_owner=True):
             TH.ok(f"بدا السبام على الإيدي {target}"),
             TH.item("الحسابات", str(res.get("accounts", "?"))),
             TH.item("المدة", fmt_duration(res.get("duration") or dur)),
-            TH.item("الفاصل", f"{res.get('interval', interval or 0.5)}s"),
+            TH.item("الفاصل", f"{res.get('interval', interval or 0.2)}s"),
         ]
         if res.get("already_running"):
             lines.insert(1, TH.warn("كاين سبام حجز خدام من قبل على نفس الهدف."))
+        lines.append(TH.note("الحجز يخدم غير كي الهدف يكون قائد سكواد في اللوبي (ماشي داخل مباراة)."))
         lines.append(TH.note("للإيقاف: /hspamstop ولا /spamstop"))
         await reply("\n".join(lines))
         return

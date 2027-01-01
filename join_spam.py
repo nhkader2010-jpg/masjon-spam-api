@@ -346,7 +346,7 @@ class JoinAccount:
 class JoinSpamEngine:
     def __init__(self, accounts, log=None, login_parallel=8, login_stagger=0.2,
                  session_refresh=1800, session_refresh_margin=300,
-                 duration=60.0, interval=0.5, burst_limit=6, reconnect_delay=0.4,
+                 duration=60.0, interval=0.2, burst_limit=20, reconnect_delay=0.15,
                  sockets="online", start_stagger=0.05, connect_timeout=10.0,
                  login_func=None):
         self.accounts = [JoinAccount(a) for a in accounts]
@@ -373,6 +373,7 @@ class JoinSpamEngine:
         self._total_sent = 0
         self._total_acked = 0
         self._total_sessions = 0
+        self._error_codes = Counter()
         self._errors = Counter()
 
     # ---- logging / errors ----
@@ -551,13 +552,22 @@ class JoinSpamEngine:
                                 if top.get(4) == 33:
                                     job["acked"] += 1
                                     job[f"acked_{mode}"] = int(job.get(f"acked_{mode}") or 0) + 1
+                                    self._total_acked += 1
                                     acc.acked += 1
                                 else:
                                     job["rejected"] += 1
                                     job[f"rejected_{mode}"] = int(job.get(f"rejected_{mode}") or 0) + 1
+                                    code = top.get(3)
+                                    if code is not None:
+                                        # 0x05 non-ACK frames carrying field 3 = server error
+                                        # (42 = target is not an available squad leader / in match)
+                                        job["error_codes"][str(code)] = int(job["error_codes"].get(str(code)) or 0) + 1
+                                        self._error_codes[str(code)] += 1
+                                    else:
+                                        job["other_frames"] = int(job.get("other_frames") or 0) + 1
                             elif ft == 0x0B:
-                                job["rejected"] += 1
-                                job[f"rejected_{mode}"] = int(job.get(f"rejected_{mode}") or 0) + 1
+                                # background/notification frames, not a rejection of our request
+                                job["bg_frames"] = int(job.get("bg_frames") or 0) + 1
                 except asyncio.CancelledError:
                     raise
                 except Exception:
@@ -736,7 +746,8 @@ class JoinSpamEngine:
     def public_job(j):
         return {k: j.get(k) for k in (
             "job_id", "target", "duration", "interval", "running", "accounts",
-            "sent", "acked", "frames", "rejected", "sessions", "reconnects",
+            "sent", "acked", "frames", "rejected", "error_codes", "bg_frames",
+            "sessions", "reconnects",
             "online_sessions", "started_at", "ends_at", "finished_at",
             "last_error", "error")}
 
@@ -762,6 +773,7 @@ class JoinSpamEngine:
             "job_id": jid, "target": target, "duration": dur, "interval": iv,
             "running": True, "accounts": len(self.accounts),
             "sent": 0, "acked": 0, "frames": 0, "rejected": 0,
+            "error_codes": {}, "bg_frames": 0, "other_frames": 0,
             "sent_online": 0, "acked_online": 0, "sent_chat": 0, "acked_chat": 0,
             "rejected_online": 0, "rejected_chat": 0,
             "sessions": 0, "reconnects": 0, "online_sessions": 0,
@@ -815,7 +827,8 @@ class JoinSpamEngine:
             job["online_sessions"] = 0
             self.log(f"join job finished job={job['job_id']} target={job['target']} "
                      f"sent={job['sent']} acked={job['acked']} frames={job['frames']} "
-                     f"rejected={job['rejected']} sessions={job['sessions']} "
+                     f"rejected={job['rejected']} bg={job.get('bg_frames', 0)} "
+                     f"err_codes={dict(job.get('error_codes') or {})} sessions={job['sessions']} "
                      f"reconnects={job['reconnects']} elapsed={job['finished_at'] - job['started_at']:.1f}s "
                      f"online={job.get('sent_online', 0)}/{job.get('acked_online', 0)} "
                      f"chat={job.get('sent_chat', 0)}/{job.get('acked_chat', 0)}")
@@ -883,10 +896,13 @@ class JoinSpamEngine:
             st.update({
                 "current_job_id": j["job_id"], "current_target": j["target"],
                 "sent": j["sent"], "acked": j["acked"], "frames": j["frames"],
-                "rejected": j["rejected"], "last_error": j.get("last_error"),
+                "rejected": j["rejected"], "error_codes": dict(j.get("error_codes") or {}),
+                "bg_frames": int(j.get("bg_frames") or 0),
+                "last_error": j.get("last_error"),
                 "online_sessions": int(j.get("_online_sockets") or 0),
             })
         st["sent_total"] = self._total_sent
         st["acked_total"] = self._total_acked
         st["sessions_total"] = self._total_sessions
+        st["error_codes_total"] = dict(self._error_codes)
         return st

@@ -78,24 +78,25 @@ DEFAULT_CONFIG = {
     "friend": {
         "enabled": True,
         "max_accounts": 0,
-        "concurrency": 30,
-        "delay": 1.0,
+        "concurrency": 60,
+        "delay": 0.5,
         "duration": 60,
         "token_refresh_margin": 1800,
-        "account_cooldown": 20.0,
+        "account_cooldown": 15.0,
         "exclude_invite_accounts": True,
     },
     "invite": {
         "enabled": True,
         "max_accounts": 0,
-        "window": 10,
-        "step": 1.2,
-        "login_parallel": 4,
-        "login_stagger": 0.4,
+        "window": 20,
+        "step": 0.8,
+        "login_parallel": 8,
+        "login_stagger": 0.2,
         "session_refresh_seconds": 25200,
         "duration": 60,
-        "interval": 1.0,
-        "queue_timeout": 3.0,
+        "interval": 0.5,
+        "parallel": 4,
+        "queue_timeout": 1.5,
         "login_mode": "auto",
     },
     "join_spam": {
@@ -108,11 +109,11 @@ DEFAULT_CONFIG = {
         "session_refresh_seconds": 1800,
         "session_refresh_margin": 300,
         "duration": 60,
-        "interval": 0.5,
-        "burst_limit": 6,
-        "reconnect_delay": 0.4,
+        "interval": 0.2,
+        "burst_limit": 20,
+        "reconnect_delay": 0.15,
         "sockets": "online",
-        "start_stagger": 0.05,
+        "start_stagger": 0.02,
         "connect_timeout": 10.0,
     },
 }
@@ -196,24 +197,25 @@ def load_config():
     f = cfg["friend"]
     f["enabled"] = _env_bool("FRIEND_ENABLED", bool(f.get("enabled", True)))
     f["max_accounts"] = _env_int("FRIEND_MAX_ACCOUNTS", int(f.get("max_accounts") or 0))
-    f["concurrency"] = _env_int("FRIEND_CONCURRENCY", int(f.get("concurrency") or 30))
-    f["delay"] = _env_float("FRIEND_DELAY", float(f.get("delay") or 1.0))
+    f["concurrency"] = _env_int("FRIEND_CONCURRENCY", int(f.get("concurrency") or 60))
+    f["delay"] = _env_float("FRIEND_DELAY", float(f.get("delay") or 0.5))
     f["duration"] = _env_float("FRIEND_DURATION", float(f.get("duration") or 60))
-    f["account_cooldown"] = _env_float("FRIEND_ACCOUNT_COOLDOWN", float(f.get("account_cooldown") or 20.0))
+    f["account_cooldown"] = _env_float("FRIEND_ACCOUNT_COOLDOWN", float(f.get("account_cooldown") or 15.0))
     f["exclude_invite_accounts"] = _env_bool(
         "FRIEND_EXCLUDE_INVITE", bool(f.get("exclude_invite_accounts", True)))
 
     i = cfg["invite"]
     i["enabled"] = _env_bool("INVITE_ENABLED", bool(i.get("enabled", True)))
     i["max_accounts"] = _env_int("INVITE_MAX_ACCOUNTS", int(i.get("max_accounts") or 0))
-    i["window"] = _env_int("INVITE_WINDOW", int(i.get("window") or 10))
-    i["step"] = _env_float("INVITE_STEP", float(i.get("step") or 1.2))
-    i["login_parallel"] = _env_int("INVITE_LOGIN_PARALLEL", int(i.get("login_parallel") or 4))
-    i["login_stagger"] = _env_float("INVITE_LOGIN_STAGGER", float(i.get("login_stagger") or 0.4))
+    i["window"] = _env_int("INVITE_WINDOW", int(i.get("window") or 20))
+    i["step"] = _env_float("INVITE_STEP", float(i.get("step") or 0.8))
+    i["login_parallel"] = _env_int("INVITE_LOGIN_PARALLEL", int(i.get("login_parallel") or 8))
+    i["login_stagger"] = _env_float("INVITE_LOGIN_STAGGER", float(i.get("login_stagger") or 0.2))
     i["session_refresh_seconds"] = _env_int("INVITE_SESSION_REFRESH", int(i.get("session_refresh_seconds") or 25200))
     i["duration"] = _env_float("INVITE_DURATION", float(i.get("duration") or 60))
-    i["interval"] = _env_float("INVITE_INTERVAL", float(i.get("interval") or 1.0))
-    i["queue_timeout"] = _env_float("INVITE_QUEUE_TIMEOUT", float(i.get("queue_timeout") or 3.0))
+    i["interval"] = _env_float("INVITE_INTERVAL", float(i.get("interval") or 0.5))
+    i["parallel"] = _env_int("INVITE_PARALLEL", int(i.get("parallel") or 4))
+    i["queue_timeout"] = _env_float("INVITE_QUEUE_TIMEOUT", float(i.get("queue_timeout") or 1.5))
 
     j = cfg["join_spam"]
     j["enabled"] = _env_bool("JOINSPAM_ENABLED", bool(j.get("enabled", True)))
@@ -227,12 +229,12 @@ def load_config():
     j["session_refresh_margin"] = _env_int(
         "JOINSPAM_SESSION_MARGIN", int(j.get("session_refresh_margin") or 300))
     j["duration"] = _env_float("JOINSPAM_DURATION", float(j.get("duration") or 60))
-    j["interval"] = _env_float("JOINSPAM_INTERVAL", float(j.get("interval") or 0.5))
-    j["burst_limit"] = _env_int("JOINSPAM_BURST_LIMIT", int(j.get("burst_limit") or 6))
-    j["reconnect_delay"] = _env_float("JOINSPAM_RECONNECT_DELAY", float(j.get("reconnect_delay") or 0.4))
+    j["interval"] = _env_float("JOINSPAM_INTERVAL", float(j.get("interval") or 0.2))
+    j["burst_limit"] = _env_int("JOINSPAM_BURST_LIMIT", int(j.get("burst_limit") or 20))
+    j["reconnect_delay"] = _env_float("JOINSPAM_RECONNECT_DELAY", float(j.get("reconnect_delay") or 0.15))
     if os.environ.get("JOINSPAM_SOCKETS"):
         j["sockets"] = os.environ["JOINSPAM_SOCKETS"].strip().lower()
-    j["start_stagger"] = _env_float("JOINSPAM_START_STAGGER", float(j.get("start_stagger") or 0.05))
+    j["start_stagger"] = _env_float("JOINSPAM_START_STAGGER", float(j.get("start_stagger") or 0.02))
     j["connect_timeout"] = _env_float("JOINSPAM_CONNECT_TIMEOUT", float(j.get("connect_timeout") or 10.0))
 
     if not cfg.get("api_secret"):
@@ -381,9 +383,9 @@ class SpamService:
             return
         self.friend = FriendSpamEngine(
             accs, data_dir=self.data_dir,
-            concurrency=int(f.get("concurrency") or 30),
+            concurrency=int(f.get("concurrency") or 60),
             refresh_margin=float(f.get("token_refresh_margin") or 1800),
-            account_cooldown=float(f.get("account_cooldown") or 20.0),
+            account_cooldown=float(f.get("account_cooldown") or 15.0),
             log=lambda m: _log(m, "FRIEND"),
         )
         _log(f"friend engine ready: {len(self.friend.accounts)} accounts "
@@ -413,16 +415,17 @@ class SpamService:
         login_mode = str(i.get("login_mode") or "auto").strip().lower()
         if login_mode not in ("auto", "main", "alt"):
             login_mode = "auto"
-        B.LOGIN_PARALLEL = max(1, int(i.get("login_parallel") or 4))
-        B.LOGIN_STAGGER = max(0.0, float(i.get("login_stagger") or 0.4))
+        B.LOGIN_PARALLEL = max(1, int(i.get("login_parallel") or 8))
+        B.LOGIN_STAGGER = max(0.0, float(i.get("login_stagger") or 0.2))
         B.SESSION_MAX_SECONDS = max(600, int(i.get("session_refresh_seconds") or 25200))
         self.invite_accounts = [
             B.Account(a["uid"], a["pass"], a["region"], login_mode) for a in accs
         ]
-        self.pool = B.Pool(self.invite_accounts, int(i.get("window") or 10), float(i.get("step") or 1.2))
+        self.pool = B.Pool(self.invite_accounts, int(i.get("window") or 20), float(i.get("step") or 0.8))
         self.invite = {"max_accounts": mx, "login_mode": login_mode}
         _log(f"invite pool ready: {len(self.invite_accounts)} accounts, "
              f"window={self.pool.window}, step={self.pool.step}, "
+             f"parallel={int(i.get('parallel') or 1)}, "
              f"login_parallel={B.LOGIN_PARALLEL}, session_refresh={B.SESSION_MAX_SECONDS}s")
 
     # ---- join-request ("حجز") spam pool ----
@@ -450,11 +453,11 @@ class SpamService:
             session_refresh=int(j.get("session_refresh_seconds") or 1800),
             session_refresh_margin=int(j.get("session_refresh_margin") or 300),
             duration=float(j.get("duration") or 60),
-            interval=float(j.get("interval") or 0.5),
-            burst_limit=int(j.get("burst_limit") or 50),
-            reconnect_delay=float(j.get("reconnect_delay") or 0.5),
-            sockets=str(j.get("sockets") or "both"),
-            start_stagger=float(j.get("start_stagger") or 0.05),
+            interval=float(j.get("interval") or 0.2),
+            burst_limit=int(j.get("burst_limit") or 20),
+            reconnect_delay=float(j.get("reconnect_delay") or 0.15),
+            sockets=str(j.get("sockets") or "online"),
+            start_stagger=float(j.get("start_stagger") or 0.02),
             connect_timeout=float(j.get("connect_timeout") or 10.0),
         )
         _log(f"join spam engine ready: {len(self.join_spam.accounts)} accounts, "
@@ -573,10 +576,13 @@ class SpamService:
     async def _invite_job_loop(self, job):
         pool = self.pool
         try:
-            while not job["_stop"].is_set() and time.time() < job["ends_at"]:
+            cfg_i = self.cfg["invite"]
+            parallel = max(1, min(int(cfg_i.get("parallel") or 1), 8))
+
+            async def _one():
                 t0 = time.time()
                 try:
-                    wait = min(float(self.cfg["invite"].get("queue_timeout") or 3.0),
+                    wait = min(float(cfg_i.get("queue_timeout") or 1.5),
                                max(0.0, job["ends_at"] - time.time()))
                     ok, acc, err = await pool.invite(job["target"], tries=job["tries"], wait=wait)
                 except asyncio.CancelledError:
@@ -596,10 +602,29 @@ class SpamService:
                 else:
                     job["failed"] += 1
                     job["last_error"] = str(err or "invite failed")[:120]
+                return time.time() - t0
+
+            while not job["_stop"].is_set() and time.time() < job["ends_at"]:
+                t0 = time.time()
+                batch = [asyncio.create_task(_one()) for _ in range(parallel)]
+                g_task = asyncio.ensure_future(asyncio.gather(*batch, return_exceptions=True))
+                stop_task = asyncio.create_task(job["_stop"].wait())
+                remain = max(0.0, job["ends_at"] - time.time())
+                done, pending = await asyncio.wait(
+                    {g_task, stop_task}, timeout=remain, return_when=asyncio.FIRST_COMPLETED)
+                if stop_task in pending:
+                    stop_task.cancel()
+                if g_task in pending:
+                    for t in batch:
+                        if not t.done():
+                            t.cancel()
+                    await asyncio.gather(*batch, return_exceptions=True)
+                    g_task.cancel()
+                    break
                 elapsed = time.time() - t0
                 remaining = job["ends_at"] - time.time()
                 wait = max(0.0, min(max(job["interval"] - elapsed, 0.05), remaining))
-                if wait > 0:
+                if wait > 0 and not job["_stop"].is_set():
                     try:
                         await asyncio.wait_for(job["_stop"].wait(), timeout=wait)
                     except asyncio.TimeoutError:
