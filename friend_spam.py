@@ -159,6 +159,48 @@ class FriendSpamEngine:
         self.logins_failed += 1
         return None
 
+    # ── background warm-up: pre-login JWT tokens so jobs fire immediately ──
+    async def warmup(self):
+        need = [uid for uid, _ in self.accounts
+                if not (self.tokens.get(uid) and self._token_is_fresh(uid))]
+        if not need or self.find_active():
+            return 0, 0
+        conn = aiohttp.TCPConnector(limit=0, limit_per_host=0, ssl=proto.make_ssl(),
+                                    ttl_dns_cache=300)
+        timeout = aiohttp.ClientTimeout(total=18, connect=8)
+        sem = asyncio.Semaphore(max(1, min(self.concurrency, 30)))
+        ok = 0
+
+        async def _one(uid):
+            nonlocal ok
+            async with sem:
+                tok = await self._get_token(session, uid)
+                if tok:
+                    ok += 1
+
+        async with aiohttp.ClientSession(connector=conn, timeout=timeout) as session:
+            await asyncio.gather(*[_one(u) for u in need], return_exceptions=True)
+        if self._tokens_dirty:
+            self._save_tokens()
+        return ok, len(need) - ok
+
+    async def warmup_loop(self):
+        first = True
+        while True:
+            try:
+                if first:
+                    await asyncio.sleep(0.5)
+                ok, failed = await self.warmup()
+                if first or failed:
+                    self.log(f"friend token warmup: ok={ok} failed={failed} "
+                             f"cached={len(self.tokens)}/{len(self.accounts)}")
+                first = False
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                self.log(f"friend warmup error: {type(e).__name__}: {str(e)[:80]}")
+            await asyncio.sleep(30.0)
+
     # ── per-account bookkeeping ──────────────────────────────────
     def _set_error(self, uid, text):
         clean = " ".join(str(text or "").split())[:110]

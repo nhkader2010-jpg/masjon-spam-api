@@ -181,11 +181,11 @@ def _keepalive_loop():
         time.sleep(KEEPALIVE_INTERVAL)
 
 
-def _tail(path, max_lines=60, max_chars=12000):
+def _tail(path, max_lines=60, max_chars=12000, skip=()):
     try:
         with open(path, "r", encoding="utf-8", errors="replace") as f:
-            lines = f.readlines()[-max_lines:]
-        return "".join(lines)[-max_chars:]
+            lines = [ln for ln in f if not any(s in ln for s in skip)]
+        return "".join(lines[-max_lines:])[-max_chars:]
     except Exception:
         return ""
 
@@ -208,9 +208,9 @@ async def _h_bot_status(request):
         "keepalive_url": PUBLIC_URL + "/health",
         "keepalive_interval_s": KEEPALIVE_INTERVAL,
         "server_time": time.strftime("%Y-%m-%d %H:%M:%S"),
-        "chat_log_tail": _tail(CHAT_LOG, 60, 11000),
+        "chat_log_tail": _tail(CHAT_LOG, 80, 12000, skip=("RX pkt type=",)),
         "lag_log_tail": _tail(LAG_LOG, 25, 4500),
-        "music_log_tail": _tail(MUSIC_LOG, 80, 10000),
+        "music_log_tail": _tail(MUSIC_LOG, 140, 14000, skip=("voice event:",)),
     })
 
 

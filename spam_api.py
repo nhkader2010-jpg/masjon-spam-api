@@ -356,6 +356,7 @@ class SpamService:
         self._inv_seq = 0
         self.join_spam = None
         self.join_account_uids = set()
+        self._warm_tasks = []
         self._log_file = os.path.join(self.data_dir, "spam_api.log")
 
     # ---- friend engine ----
@@ -481,6 +482,11 @@ class SpamService:
                 asyncio.create_task(B.start_accounts(self.invite_accounts)),
                 asyncio.create_task(B.status_loop(self.pool)),
             ]
+        # تسخين مسبق: دخول الحسابات قبل ما يجي الأمر باش السبام يبدا يرسل فوراً
+        if self.join_spam is not None:
+            self._warm_tasks.append(asyncio.create_task(self.join_spam.warmup_loop()))
+        if self.friend is not None:
+            self._warm_tasks.append(asyncio.create_task(self.friend.warmup_loop()))
 
     async def stop(self):
         # invite jobs
@@ -503,6 +509,8 @@ class SpamService:
         # friend jobs
         if self.friend is not None:
             await self.friend.shutdown()
+        for t in self._warm_tasks:
+            t.cancel()
         for t in self.invite_tasks:
             t.cancel()
 

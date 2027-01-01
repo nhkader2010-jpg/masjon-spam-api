@@ -323,9 +323,11 @@ def _status_text(st):
 
 
 async def _stop_both(reply):
-    r1 = await api_request("POST", "/api/friend/stop", {})
-    r2 = await api_request("POST", "/api/invite/stop", {})
-    r3 = await api_request("POST", "/api/joinspam/stop", {})
+    r1, r2, r3 = await asyncio.gather(
+        api_request("POST", "/api/friend/stop", {}),
+        api_request("POST", "/api/invite/stop", {}),
+        api_request("POST", "/api/joinspam/stop", {}),
+    )
     bad = [r for r in (r1, r2, r3) if not r.get("ok")]
     if bad and not any(r.get("ok") for r in (r1, r2, r3)):
         await reply(TH.err(_err_text(bad[0])))
@@ -452,12 +454,23 @@ async def handle_command(text, reply, is_owner=True):
         if interval_given:
             join_payload["interval"] = interval
         log(f"spam start target={target} dur={dur} interval={interval} owner={is_owner}")
-        fres = {"ok": True, "skipped": True}
-        if is_owner:
-            fres = await api_request("POST", "/api/friend/start", {"uid": target, "duration": dur})
-        ires = await api_request("POST", "/api/invite/start",
-                                 {"uid": target, "duration": dur, "interval": interval})
-        jres = await api_request("POST", "/api/joinspam/start", join_payload)
+        async def _friend_start():
+            if not is_owner:
+                return {"ok": True, "skipped": True}
+            return await api_request("POST", "/api/friend/start", {"uid": target, "duration": dur})
+        # نبداو الثلاثة (صداقة + دعوات + حجز) في نفس اللحظة بلا انتظار واحد وراء الآخر
+        _raw = await asyncio.gather(
+            _friend_start(),
+            api_request("POST", "/api/invite/start",
+                        {"uid": target, "duration": dur, "interval": interval}),
+            api_request("POST", "/api/joinspam/start", join_payload),
+            return_exceptions=True,
+        )
+        def _norm_res(r):
+            if isinstance(r, dict):
+                return r
+            return {"ok": False, "_error": f"{type(r).__name__}: {str(r)[:80]}"}
+        fres, ires, jres = (_norm_res(r) for r in _raw)
         f_ok = bool(fres.get("ok")) if is_owner else None
         i_ok = bool(ires.get("ok"))
         j_ok = bool(jres.get("ok"))

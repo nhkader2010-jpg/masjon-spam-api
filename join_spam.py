@@ -454,6 +454,35 @@ class JoinSpamEngine:
     def _invalidate_login(self, uid):
         self.logins.pop(str(uid), None)
 
+    # ---- background warm-up (pre-login so jobs send immediately) ----
+    async def warmup_once(self):
+        if not self.accounts:
+            return 0
+        async def _one(acc):
+            try:
+                ld, _ = await self._get_login(acc)
+                return bool(ld)
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                return False
+        res = await asyncio.gather(*[_one(a) for a in self.accounts], return_exceptions=True)
+        return sum(1 for r in res if r is True)
+
+    async def warmup_loop(self):
+        try:
+            await asyncio.sleep(0.2)
+            while True:
+                try:
+                    await self.warmup_once()
+                except asyncio.CancelledError:
+                    raise
+                except Exception as e:
+                    self.log(f"warmup error: {type(e).__name__}: {str(e)[:80]}")
+                await asyncio.sleep(45.0)
+        except asyncio.CancelledError:
+            raise
+
     # ---- small async helpers ----
     async def _wait_any(self, events, timeout):
         """Wait until one of asyncio.Event in events is set, or timeout."""
