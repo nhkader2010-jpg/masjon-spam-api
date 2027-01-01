@@ -12,7 +12,7 @@
     /ispam <uid> [المدة] [الفاصل]     سبام دعوات السكواد فقط (افتراضي 60s / 0.5s)
     /ispamstop                        إيقاف سبام الدعوات
     /hspam <uid> [المدة] [الفاصل]     سبام الحجز: طلبات انضمام للسكواد (افتراضي 60s / 0.2s)
-                                      ملاحظة: الحجز يخدم غير كي الهدف قائد سكواد في اللوبي (ماشي داخل مباراة)
+                                      ملاحظة: الحجز يخدم كي الهدف يكون قائد سكواد (في اللوبي أو داخل مباراة بالسكواد)
     /hspamstop                        إيقاف سبام الحجز
     /spamstop                         إيقاف كل السبام (صداقة + دعوات + حجز)
     /spamstatus                       حالة الخدمة والحسابات
@@ -200,7 +200,7 @@ def _usage_hspam():
         TH.title("سبام الحجز (طلبات الانضمام للسكواد)", "🎯", TH.CYAN),
         TH.item("/hspam <uid> [المدة] [الفاصل]", "طلبات انضمام (حجز) للسكواد (افتراضي 60s / 0.2s)", cmd_color=TH.GOLD),
         TH.item("/hspamstop", "إيقاف سبام الحجز", cmd_color=TH.GOLD),
-        TH.note("الحجز يخدم غير كي الهدف يكون قائد سكواد في اللوبي (ماشي داخل مباراة)."),
+        TH.note("الحجز يخدم كي الهدف يكون قائد سكواد (في اللوبي أو داخل مباراة بالسكواد). إلا كان سولو/ماشي قائد → كود 42."),
         TH.note("مثال: /hspam 123456789 2m 0.2"),
     ])
 
@@ -216,7 +216,7 @@ def _usage_spam(is_owner=True):
         TH.item("/hspamstop", "إيقاف سبام الحجز", cmd_color=TH.GOLD),
         TH.item("/spamstop", "إيقاف كل السبام", cmd_color=TH.GOLD),
         TH.item("/spamstatus", "حالة الخدمة والجوبات", cmd_color=TH.GOLD),
-        TH.note("الحجز يخدم غير كي الهدف يكون قائد سكواد في اللوبي (ماشي داخل مباراة)."),
+        TH.note("الحجز يخدم كي الهدف يكون قائد سكواد (في اللوبي أو داخل مباراة بالسكواد)."),
         TH.note("مثال: /spam 123456789 2m 0.5"),
     ]
     if is_owner:
@@ -308,7 +308,7 @@ def _status_text(st):
             lines.append(TH.bullet("أكواد أخطاء الحجز: " + " │ ".join(f"كود {k} ×{v}" for k, v in top),
                                    color=TH.AMBER, mark="⚠", mark_color=TH.AMBER))
             if "42" in ec:
-                lines.append(TH.bullet("كود 42 = الهدف ماشي قائد سكواد في اللوبي (ولا داخل مباراة) — الحجز ما يقبلش.",
+                lines.append(TH.bullet("كود 42 = الهدف ماشي قائد سكواد متاح (سولو/ماشي قائد/السكواد عامر) — لازم يكون قائد سكواد.",
                                        color=TH.AMBER, mark="⚠", mark_color=TH.AMBER))
         if j.get("acked_total"):
             lines.append(TH.bullet(f"مجموع تأكيدات الحجز: {j.get('acked_total', 0)}", color=TH.MUTED, mark="•", mark_color=TH.CYAN))
@@ -502,7 +502,7 @@ async def handle_command(text, reply, is_owner=True):
         else:
             lines.append(TH.bullet("🎯 سبام الحجز: " + _err_text(jres),
                                    mark="✖", mark_color=TH.AMBER))
-        lines.append(TH.note("الحجز يخدم غير كي الهدف يكون قائد سكواد في اللوبي (ماشي داخل مباراة)."))
+        lines.append(TH.note("الحجز يخدم كي الهدف يكون قائد سكواد (في اللوبي أو داخل مباراة بالسكواد)."))
         lines.append(TH.note("للإيقاف: /spamstop │ الحالة: /spamstatus"))
         await reply("\n".join(lines))
         return
@@ -646,7 +646,7 @@ async def handle_command(text, reply, is_owner=True):
         ]
         if res.get("already_running"):
             lines.insert(1, TH.warn("كاين سبام حجز خدام من قبل على نفس الهدف."))
-        lines.append(TH.note("الحجز يخدم غير كي الهدف يكون قائد سكواد في اللوبي (ماشي داخل مباراة)."))
+        lines.append(TH.note("الحجز يخدم كي الهدف يكون قائد سكواد (في اللوبي أو داخل مباراة بالسكواد)."))
         lines.append(TH.note("للإيقاف: /hspamstop ولا /spamstop"))
         await reply("\n".join(lines))
         return

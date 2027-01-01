@@ -560,7 +560,7 @@ class JoinSpamEngine:
                                     code = top.get(3)
                                     if code is not None:
                                         # 0x05 non-ACK frames carrying field 3 = server error
-                                        # (42 = target is not an available squad leader / in match)
+                                        # (42 = target is not an available squad leader: solo / not leader / no room)
                                         job["error_codes"][str(code)] = int(job["error_codes"].get(str(code)) or 0) + 1
                                         self._error_codes[str(code)] += 1
                                     else:
