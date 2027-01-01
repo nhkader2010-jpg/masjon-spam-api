@@ -330,6 +330,46 @@ def _clean_track_title(raw: str, max_len: int = 26) -> str:
     return s or "أغنية"
 
 
+def _clean_remote_title(raw: str, max_len: int = 38) -> str:
+    """عنوان قصير ونظيف لبحث ساوندكلاود عبر السيرفر البديل."""
+    s = str(raw or "").strip()
+    s = re.sub(r'["\'`]+', "", s)
+    s = re.sub(r'[\(\[][^\)\]]*[\)\]]', ' ', s)
+    if "|" in s:
+        parts = [p.strip() for p in s.split("|") if p.strip()]
+        ascii_parts = [p for p in parts if any("a" <= c.lower() <= "z" for c in p)]
+        s = ascii_parts[0] if ascii_parts else (parts[0] if parts else s)
+    if "/" in s:
+        parts = [p.strip() for p in s.split("/") if p.strip()]
+        s = parts[0] if parts else s
+    s = re.sub(r'\s+[-–—]?\s*(?:ft|feat|featuring)\.?\s+.*$', '', s, flags=re.I)
+    s = re.sub(r'[#@]\S+', ' ', s)
+    s = re.sub(r'\s+', ' ', s).strip(" -–—|/,.()[]")
+    if len(s) > max_len:
+        cut = s[:max_len].rstrip(" -–—|/,.(")
+        if " " in cut and len(cut) > 16:
+            cut = cut.rsplit(" ", 1)[0]
+        s = cut.rstrip(" -–—|/,.(")
+    return s
+
+
+def _remote_title_variants(title: str, extra_titles=None) -> List[str]:
+    variants: List[str] = []
+    cleaned: List[str] = []
+    for src in [title] + list(extra_titles or []):
+        c = _clean_remote_title(src, 38)
+        if c and c not in cleaned:
+            cleaned.append(c)
+    for c in cleaned:
+        if c not in variants:
+            variants.append(c)
+    for c in cleaned[:2]:
+        r = f"{c} remix"
+        if r not in variants:
+            variants.append(r)
+    return variants[:4]
+
+
 def _has_bangla(text: str) -> bool:
     return any("\u0980" <= ch <= "\u09FF" for ch in text)
 
@@ -1470,7 +1510,8 @@ class MusicPlayer:
         if not self.history:
             return
         seed = self.history[-1]
-        found = [] if str(seed).startswith("sc") else await _youtube_mix(seed)
+        # مع السيرفر البديل (Render محجوب من يوتيوب) نتخطاو youtubei mix ونستعمل البحث عبر السيرفر مباشرة
+        found = [] if (_remote_cfg() or str(seed).startswith("sc")) else await _youtube_mix(seed)
         if not found:
             title = _clean_track_title((self.current or {}).get("title") or self.seed_title, 60)
             found = [r for r in await self.search_youtube(f"{title} similar songs") if not r["live"]]
@@ -1559,44 +1600,76 @@ class MusicPlayer:
                         _err(f"[YT SERVER] search HTTP {r.status}")
                         return []
                     data = await r.json()
-            return data.get("results", [])
+            raw = data.get("results", []) if isinstance(data, dict) else []
+            results = []
+            for it in (raw if isinstance(raw, list) else []):
+                if not isinstance(it, dict):
+                    continue
+                vid = str(it.get("id") or "").strip()
+                if len(vid) != 11:      # نحيّدو القنوات/القوائم (IDs طويلة بحال UC...)
+                    continue
+                dur = it.get("duration")
+                if not isinstance(dur, (int, float)):
+                    dur = None
+                results.append({
+                    "id": vid,
+                    "title": str(it.get("title") or "أغنية"),
+                    "url": str(it.get("url") or f"https://www.youtube.com/watch?v={vid}"),
+                    "duration": int(dur) if dur is not None else None,
+                    "live": bool(it.get("live")),
+                })
+            return results
         except Exception as e:
             _err(f"[YT SERVER] search failed: {e}")
             return []
 
-    async def _remote_download(self, cfg: Dict, url: str, title: str, on_progress=None) -> Optional[str]:
+    async def _remote_download(self, cfg: Dict, url: str, title: str, on_progress=None,
+                               extra_titles=None) -> Optional[str]:
         import aiohttp
-        tmp_dir = tempfile.mkdtemp(prefix="MASJON_music_")
-        try:
-            timeout = aiohttp.ClientTimeout(total=DOWNLOAD_TIMEOUT_SECONDS + 120)
-            async with aiohttp.ClientSession(timeout=timeout) as ses:
-                async with ses.get(cfg["url"] + "/audio", params={"url": url, "title": title},
-                                   headers={"X-Key": cfg["key"]}) as r:
-                    if r.status != 200:
-                        _err(f"[YT SERVER] download HTTP {r.status} | {(await r.text())[:200]}")
-                        shutil.rmtree(tmp_dir, ignore_errors=True)
-                        return None
-                    ext = re.sub(r"[^a-z0-9]", "", (r.headers.get("X-Ext") or "m4a").lower()) or "m4a"
-                    total = int(r.headers.get("Content-Length") or 0)
-                    path = os.path.join(tmp_dir, f"track.{ext}")
-                    got, last_pct = 0, -1
-                    with open(path, "wb") as f:
-                        async for chunk in r.content.iter_chunked(65536):
-                            f.write(chunk)
-                            got += len(chunk)
-                            if total and on_progress:
-                                step = (int(got * 100 / total) // 10) * 10
-                                if last_pct < step <= 100:
-                                    last_pct = step
-                                    await on_progress(step)
-            if got == 0:
+        variants = _remote_title_variants(title, extra_titles) or [""]
+        timeout = aiohttp.ClientTimeout(total=DOWNLOAD_TIMEOUT_SECONDS + 120)
+        last_info = ""
+        for vt in variants:
+            tmp_dir = tempfile.mkdtemp(prefix="MASJON_music_")
+            got = 0
+            try:
+                async with aiohttp.ClientSession(timeout=timeout) as ses:
+                    async with ses.get(cfg["url"] + "/audio", params={"url": url, "title": vt},
+                                       headers={"X-Key": cfg["key"]}) as r:
+                        if r.status != 200:
+                            body = (await r.text())[:150].replace("\n", " ")
+                            last_info = f"HTTP {r.status} title={vt!r} | {body}"
+                            _log(f"[YT SERVER] audio try failed: {last_info}"[:220])
+                            shutil.rmtree(tmp_dir, ignore_errors=True)
+                            continue
+                        ext = re.sub(r"[^a-z0-9]", "", (r.headers.get("X-Ext") or "m4a").lower()) or "m4a"
+                        total = int(r.headers.get("Content-Length") or 0)
+                        path = os.path.join(tmp_dir, f"track.{ext}")
+                        last_pct = -1
+                        with open(path, "wb") as f:
+                            async for chunk in r.content.iter_chunked(65536):
+                                f.write(chunk)
+                                got += len(chunk)
+                                if total and on_progress:
+                                    step = (int(got * 100 / total) // 10) * 10
+                                    if last_pct < step <= 100:
+                                        last_pct = step
+                                        await on_progress(step)
+                if got == 0:
+                    shutil.rmtree(tmp_dir, ignore_errors=True)
+                    continue
+                _log(f"[YT SERVER] audio OK title={vt!r} size={got}")
+                return path
+            except asyncio.CancelledError:
                 shutil.rmtree(tmp_dir, ignore_errors=True)
-                return None
-            return path
-        except Exception as e:
-            _err(f"[YT SERVER] download failed: {e}")
-            shutil.rmtree(tmp_dir, ignore_errors=True)
-            return None
+                raise
+            except Exception as e:
+                last_info = f"{type(e).__name__}: {e}"
+                _err(f"[YT SERVER] download failed title={vt!r}: {e}")
+                shutil.rmtree(tmp_dir, ignore_errors=True)
+        if last_info:
+            _err(f"[YT SERVER] all audio attempts failed | {last_info[:150]}")
+        return None
 
     async def _local_search_youtube(self, query: str) -> List[Dict]:
         is_url = bool(re.match(r"^https?://", query.strip(), re.I))
@@ -1663,14 +1736,15 @@ class MusicPlayer:
         query = (query or "").strip()
         if not query:
             return []
-        results = await self._local_search_youtube(query)
-        if results:
-            return results
         cfg = _remote_cfg()
         if cfg:
-            _log("فشل البحث المحلي في يوتيوب - نجرب السيرفر البديل")
+            # Render/الداتاسنتر محجوب من يوتيوب: السيرفر البديل أولاً
             results = await self._remote_search(query, cfg)
-        return results
+            if results:
+                _log(f"[YT SERVER] search OK ({len(results)} results) q={query[:40]!r}")
+                return results
+            _log("السيرفر البديل ما لقاش نتائج - نجرب البحث المحلي")
+        return await self._local_search_youtube(query)
 
     async def _download_once(self, target: str, extra: List[str], on_progress=None):
         tmp_dir = tempfile.mkdtemp(prefix="MASJON_music_")
@@ -1730,11 +1804,26 @@ class MusicPlayer:
         finally:
             self._dl_proc = None
 
-    async def download_audio(self, url: str, on_progress=None, title: str = "") -> Optional[str]:
+    async def download_audio(self, url: str, on_progress=None, title: str = "",
+                             use_remote: bool = True, extra_titles=None) -> Optional[str]:
         token = self._play_token
         last_err = ""
         blocked = False
-        # 0) الطريق السريع: رابط يوتيوب مباشر قابل للبث ثم تحميل مجزّأ Range
+        remote_tried = False
+        # 0) السيرفر البديل (MASJON_YT_API_URL/KEY): Render محجوب من يوتيوب، نستعملوه أولاً
+        cfg = _remote_cfg() if use_remote else None
+        if cfg and token == self._play_token:
+            remote_tried = True
+            _log(f"[YT SERVER] downloading via remote server: {title or url}"[:160])
+            path = await self._remote_download(cfg, url, title, on_progress, extra_titles=extra_titles)
+            if path:
+                try:
+                    _log(f"[YT SERVER] download OK size={os.path.getsize(path)}")
+                except Exception:
+                    pass
+                return path
+            _log("السيرفر البديل فشل في التحميل - نجرب التحميل المحلي")
+        # 1) الطريق السريع: رابط يوتيوب مباشر قابل للبث ثم تحميل مجزّأ Range
         yt_target = ""
         m_yt = re.match(r"^https?://", url or "") and ("youtube.com" in url or "youtu.be" in url)
         if m_yt:
@@ -1805,10 +1894,10 @@ class MusicPlayer:
         if blocked and not _cookies_file():
             _err("[YT DOWNLOAD] يوتيوب يحظر هذا الاتصال. الحل: صدّر كوكيز يوتيوب (Netscape) "
                  "إلى ملف MASJON_cookies.txt بجانب main.py ثم نفّذ: pip install -U yt-dlp")
-        cfg = _remote_cfg()
+        cfg = _remote_cfg() if (use_remote and not remote_tried) else None
         if cfg and token == self._play_token:
             _log("فشل التحميل المحلي - نجرب السيرفر البديل")
-            path = await self._remote_download(cfg, url, title, on_progress)
+            path = await self._remote_download(cfg, url, title, on_progress, extra_titles=extra_titles)
             if path:
                 return path
         _err(f"[YT DOWNLOAD] فشلت كل محاولات التحميل | {last_err}")
@@ -2176,10 +2265,13 @@ class MusicPlayer:
         token = self._play_token
         await reply(_m(TH.info(f"نبحث في يوتيوب على: [F8FAFC]«{_clean_track_title(query, 30)}»...")))
         # ── الطريق السريع: بحث + استخراج رابط الصوت المباشر بنداء واحد ثم بث فوري بلا تحميل ──
-        t_fast = time.monotonic()
-        fast = await self._resolve_direct(query)
-        if token != self._play_token:
-            return
+        # مع السيرفر البديل (Render): نتخطاو يوتيوب المحلي المحجوب ونمشيو مباشرة للبحث/التحميل عبر السيرفر
+        fast = None
+        if not _remote_cfg():
+            t_fast = time.monotonic()
+            fast = await self._resolve_direct(query)
+            if token != self._play_token:
+                return
         if fast:
             _log(f"fast resolve OK in {time.monotonic() - t_fast:.1f}s: {fast['id']}")
             first = {"id": fast["id"], "title": fast["title"], "url": fast["url"],
@@ -2197,19 +2289,33 @@ class MusicPlayer:
             return
         # ── الطريق الاحتياطي: بحث عادي ثم تحميل الملف ──
         results = await self.search_youtube(query)
-        results = [r for r in results if not r["live"]
-                   and (r["duration"] is None or r["duration"] <= MAX_TRACK_SECONDS)]
+        results = [r for r in results if not r.get("live")
+                   and len(str(r.get("id") or "")) == 11
+                   and (r.get("duration") is None or r["duration"] <= MAX_TRACK_SECONDS)]
         if token != self._play_token:
             return
         if not results:
             await reply(_m(TH.err("ما لقيناش نتيجة قابلة للتشغيل. جرّب اسم أغنية آخر.")))
             return
-        first = results[0]
         self.seed_title, self._reply = query, reply
-        self.current, self.pos, self.history = first, 0.0, [first["id"]]
-        self.mode = "radio"
-        self._save_state()
-        path = await self.download_audio(first["url"], title=first["title"])
+        first = None
+        path = None
+        cfg = _remote_cfg()
+        if cfg:
+            # نجربو أول نتيجة؛ إذا فشلت (ساوندكلاود ما لقاهاش) نجربو النتيجة الثانية
+            for cand in results[:2]:
+                if token != self._play_token:
+                    return
+                p = await self._remote_download(cfg, cand["url"], cand["title"], extra_titles=[query])
+                if p:
+                    first, path = cand, p
+                    break
+                _log(f"[YT SERVER] candidate failed id={cand.get('id')} q={query[:30]!r}")
+        if not path:
+            if first is None:
+                first = results[0]
+            path = await self.download_audio(first["url"], title=first["title"],
+                                             use_remote=not bool(cfg), extra_titles=[query])
         if token != self._play_token:
             if path:
                 _remove_path(path)
@@ -2220,6 +2326,8 @@ class MusicPlayer:
             self._save_state()
             await reply(_m(TH.err("ما قدرناش نحمّلوا الأغنية من يوتيوب. جرّب مرة أخرى أو اسم أغنية آخر.")))
             return
+        self.current, self.pos, self.history = first, 0.0, [first["id"]]
+        self.mode = "radio"
         self.track_path = path
         self._save_state()
         await reply(_m(TH.ok(f"نشغّل دوك: [38BDF8]{_clean_track_title(first['title'], 22)}")))
