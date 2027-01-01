@@ -61,6 +61,34 @@ UDP_TOKEN = 0x6050BE7E
 UDP_HELLO_K = bytes.fromhex("e4060000")
 UDP_SILENCE = b"\x48"
 
+# ── Voice SDK verify/redirect (الطريق الصحيح لغرفة الصوت تاع السكواد) ──
+# الديسپاتشر القديم 148.222.x كان يرجع edge غالط: اللاعبين متصلين بـ 148.153.85.x/82.x
+# (نفس عائلة game voice edges). SDK verify + redirect يرجع بالضبط edge تاع الغرفة.
+VOICE_SDK_DOMAIN = "ff.rtc.grtc.garenanow.com"
+VOICE_SDK_VERIFY_URL = f"https://{VOICE_SDK_DOMAIN}/sdk/sdk_verify"
+VOICE_BASE_HEX = (
+    "0a8e01" "0811100b180122" "04534f4e59" "2a013930cc80868c02" "3a0b61726d65616269"
+    "2d763761" "4200" "4a2438323934386166322d313737392d346438372d613864352d356237363962376365623934"
+    "522a464644353846423446373646363438433241354532314542434641334141453831423443394237443937"
+    "5a05766f696365" "62075851" "2d42453432" "6802" "720471636f6d" "100b"
+)
+VOICE_SDK_VERIFY_PAYLOAD = bytes.fromhex(
+    "0a8e010800100b180122074f6e65506c75732a013930cc80868c023a0961726d3634"
+    "2d76386142004a2439313864346563382d383733332d343930622d626334362d643132"
+    "666139396337383238522a464644353846423446373646363438433241354532314542"
+    "4346413341414538314234433942374439375a05766f69636562064e45323231316802"
+    "720471636f6d12800160ad4251d2f821e2701e5e1d8b607d2b34dcb0c512300ac3e5839"
+    "6155780dc64686b20d05581c038ae28539fc3bc21ced330e31721e18e6c626972829f"
+    "6878cb8ec7d95f2f7391bd25f9d7296f09f56f9bc5bccabaf10f09b58c39dc02c08995"
+    "d6abe727d93bcea4123da86ad42f6500fa68e74ddc2ed2cb7af0aadd22d2ec93180120"
+    "063800"
+)
+VOICE_REDIRECT_FALLBACKS = [("148.153.85.70", 6674), ("148.153.85.71", 6674), ("148.153.85.72", 6674)]
+_VOICE_EXT_REGIONS = {
+    "EUROPE": "eu", "VN": "vn", "SA": "sa", "BR": "br", "ID": "id", "TW": "tw",
+    "TH": "th", "SG": "sg", "ME": "me", "IND": "in", "NA": "na", "LATAM": "la",
+}
+
 
 def _music_log_file(prefix: str, msg: str):
     try:
@@ -164,6 +192,28 @@ def built_voice_server_packet(chat_id: str, region: str = "BD") -> bytes:
     device_id = _voice_device_id(region)
     inner = _voice_inner(17, device_id)
     body = _vs(1, f"{device_id}_{chat_id}") + _vs(2, inner) + _vn(3, 2) + _vs(4, "ie")
+    return struct.pack(">I", len(body)) + body
+
+
+def _voice_ext_region(region: str) -> str:
+    reg = str(region or "ME").upper()
+    return _VOICE_EXT_REGIONS.get(reg, reg.lower()[:2] or "me")
+
+
+def built_voice_redirect_packet(chat_id: str, region: str = "ME") -> bytes:
+    """cmd 17 (voice redirect) ببروفايل الجهاز الجديد: device_id + REGION_room + ext_region."""
+    reg = str(region or "ME").upper()
+    f1 = f"{APP_ID}{reg}_{chat_id}".encode()
+    base = bytes.fromhex(VOICE_BASE_HEX)
+    inner = bytearray(base[3:3 + 142])
+    inner[1] = 0x11  # cmd_type = 17
+    eb = _voice_ext_region(reg).encode()
+    body = (
+        b"\x0a" + _vi(len(f1)) + f1
+        + b"\x12" + _vi(len(inner)) + bytes(inner)
+        + b"\x18\x02"
+        + b"\x22" + _vi(len(eb)) + eb
+    )
     return struct.pack(">I", len(body)) + body
 
 
@@ -651,7 +701,84 @@ def _decode_simple(body: bytes) -> Dict:
     return out
 
 
+async def _sdk_redirect_candidates(timeout: float = 7.0) -> List[tuple]:
+    """SDK verify يرجع لستة سيرفرات redirect حسب IP/المنطقة."""
+    import aiohttp
+    out: List[tuple] = []
+    try:
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=timeout)) as ses:
+            async with ses.post(
+                VOICE_SDK_VERIFY_URL, data=VOICE_SDK_VERIFY_PAYLOAD,
+                headers={
+                    "Host": VOICE_SDK_DOMAIN, "Accept": "*/*", "Accept-Encoding": "identity",
+                    "Content-Type": "application/x-www-form-urlencoded",
+                    "Content-Length": str(len(VOICE_SDK_VERIFY_PAYLOAD)),
+                }, ssl=False) as r:
+                if r.status != 200:
+                    _log(f"[VOICE SDK] verify HTTP {r.status}")
+                    return []
+                body = await r.read()
+        proto = _decode_full(body)
+        cands = proto.get(5) or []
+        if isinstance(cands, dict):
+            cands = [cands]
+        for c in cands:
+            if not isinstance(c, dict):
+                continue
+            ip, port = c.get(1), c.get(2)
+            if isinstance(ip, str) and "." in ip and isinstance(port, int) and (ip, port) not in out:
+                out.append((ip, port))
+    except Exception as e:
+        _log(f"[VOICE SDK] verify failed: {type(e).__name__}: {e}")
+    return out
+
+
+async def _voice_redirect_lookup(host: str, port: int, chat_id: str, region: str,
+                                 timeout: float = 6.0) -> Optional[Dict]:
+    writer = None
+    try:
+        reader, writer = await asyncio.wait_for(asyncio.open_connection(host, int(port)), timeout)
+        pkt = built_voice_redirect_packet(chat_id, region)
+        writer.write(pkt[:4])
+        await writer.drain()
+        writer.write(pkt[4:])
+        await writer.drain()
+        hdr = await asyncio.wait_for(reader.readexactly(4), timeout)
+        n = struct.unpack(">I", hdr)[0]
+        if n == 0 or n > 65535:
+            return None
+        body = await asyncio.wait_for(reader.readexactly(n), timeout)
+        res = _decode_full(body)
+        ip, prt = res.get(1), res.get(2)
+        if isinstance(ip, str) and "." in ip and isinstance(prt, int):
+            return res
+    except Exception as e:
+        _log(f"[VOICE SDK] redirect {host}:{port} error: {type(e).__name__}: {e}")
+    finally:
+        if writer:
+            writer.close()
+            try:
+                await writer.wait_closed()
+            except Exception:
+                pass
+    return None
+
+
 async def send_voice_server(chat_id: str, region: str = "BD", timeout: float = 8.0) -> Optional[Dict]:
+    # 1) SDK verify -> redirect servers (نفس edge اللي يتصل بيه اللاعبين في اللعبة)
+    sdk_cands = await _sdk_redirect_candidates(min(7.0, timeout))
+    if sdk_cands:
+        _log("[VOICE SDK] redirect servers: " + ", ".join(f"{h}:{p}" for h, p in sdk_cands))
+    redirects = list(sdk_cands)
+    for hp in VOICE_REDIRECT_FALLBACKS:
+        if hp not in redirects:
+            redirects.append(hp)
+    for host, port in redirects:
+        res = await _voice_redirect_lookup(host, port, chat_id, region, timeout=min(6.0, timeout))
+        if res:
+            _log(f"[VOICE SDK] room={chat_id} edge -> {res.get(1)}:{res.get(2)} (via {host}:{port})")
+            return res
+    # 2) الديسپاتشر القديم (احتياطي فقط)
     pkt = built_voice_server_packet(chat_id, region)
     for host, port in VOICE_DISPATCHERS:
         writer = None
@@ -670,7 +797,7 @@ async def send_voice_server(chat_id: str, region: str = "BD", timeout: float = 8
             res = _decode_simple(body)
             ip, prt = res.get(1), res.get(2)
             if isinstance(ip, str) and isinstance(prt, int):
-                _log(f"Redirect -> {ip}:{prt}")
+                _log(f"Redirect (legacy) -> {ip}:{prt}")
                 return res
         except Exception as e:
             _log(f"Dispatcher {host}:{port} error: {e}")
