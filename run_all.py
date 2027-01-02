@@ -45,12 +45,24 @@ try:
     BOT_STALL_SECONDS = max(300.0, float(os.environ.get("BOT_STALL_SECONDS", "1200")))
 except Exception:
     BOT_STALL_SECONDS = 1200.0
+try:
+    # إعادة تشغيل دورية للبوت كل 30 دقيقة (BOT_RESTART_SECONDS=0 لتعطيلها)
+    BOT_RESTART_SECONDS = float(os.environ.get("BOT_RESTART_SECONDS", "1800"))
+    if BOT_RESTART_SECONDS <= 0:
+        BOT_RESTART_SECONDS = 0.0
+    elif BOT_RESTART_SECONDS < 60.0:
+        BOT_RESTART_SECONDS = 60.0
+except Exception:
+    BOT_RESTART_SECONDS = 1800.0
 PUBLIC_URL = (os.environ.get("RENDER_EXTERNAL_URL") or "https://masjon-spam-api.onrender.com").rstrip("/")
 
 BOT_STATE = {
     "proc": None,
     "started_at": None,
     "restarts": 0,
+    "scheduled_restarts": 0,
+    "last_restart_at": None,
+    "last_restart_reason": None,
     "last_exit": None,
     "last_spawn_error": None,
 }
@@ -131,6 +143,30 @@ def _chat_log_idle_seconds(now):
     return now - max(last, started)
 
 
+def _stop_bot_proc(proc, wait_s=8.0):
+    """إيقاف عملية البوت بهدوء (terminate) ثم قتلها (kill) إلا ما خرجتش."""
+    if proc is None:
+        return None
+    try:
+        proc.terminate()
+    except Exception:
+        pass
+    deadline = time.time() + wait_s
+    while time.time() < deadline:
+        rc = proc.poll()
+        if rc is not None:
+            return rc
+        time.sleep(0.25)
+    try:
+        proc.kill()
+    except Exception:
+        pass
+    try:
+        return proc.wait(timeout=3)
+    except Exception:
+        return proc.poll()
+
+
 def _supervise_bot():
     while True:
         try:
@@ -146,14 +182,30 @@ def _supervise_bot():
             if rc is not None:
                 BOT_STATE["last_exit"] = rc
                 BOT_STATE["restarts"] = int(BOT_STATE.get("restarts") or 0) + 1
+                BOT_STATE["last_restart_at"] = time.time()
+                BOT_STATE["last_restart_reason"] = "exit"
                 _log(f"bot exited code={rc}; restarting in 5s")
                 BOT_STATE["proc"] = None
                 time.sleep(5)
                 continue
             now = time.time()
             age = now - (BOT_STATE.get("started_at") or now)
+            if BOT_RESTART_SECONDS > 0 and age >= BOT_RESTART_SECONDS:
+                _log(f"bot scheduled restart after {int(age)}s "
+                     f"(interval={int(BOT_RESTART_SECONDS)}s) pid={proc.pid}")
+                rc = _stop_bot_proc(proc)
+                BOT_STATE["last_exit"] = rc
+                BOT_STATE["last_restart_at"] = time.time()
+                BOT_STATE["last_restart_reason"] = "scheduled"
+                BOT_STATE["restarts"] = int(BOT_STATE.get("restarts") or 0) + 1
+                BOT_STATE["scheduled_restarts"] = int(BOT_STATE.get("scheduled_restarts") or 0) + 1
+                BOT_STATE["proc"] = None
+                time.sleep(2)
+                continue
             if age > 300 and _chat_log_idle_seconds(now) > BOT_STALL_SECONDS:
                 _log(f"bot silent for {int(_chat_log_idle_seconds(now))}s -> killing pid={proc.pid}")
+                BOT_STATE["last_restart_at"] = time.time()
+                BOT_STATE["last_restart_reason"] = "stall"
                 try:
                     proc.kill()
                 except Exception:
@@ -261,12 +313,20 @@ async def _h_bot_status(request):
     alive = bool(proc is not None and proc.poll() is None)
     now = time.time()
     started = BOT_STATE.get("started_at")
+    next_restart_s = None
+    if alive and started and BOT_RESTART_SECONDS > 0:
+        next_restart_s = max(0, round(started + BOT_RESTART_SECONDS - now, 1))
     return web.json_response({
         "ok": True,
         "bot_enabled": BOT_ENABLED,
         "bot_alive": alive,
         "bot_pid": proc.pid if proc is not None else None,
         "uptime_s": round(now - started, 1) if alive and started else None,
+        "restart_interval_s": BOT_RESTART_SECONDS if BOT_RESTART_SECONDS > 0 else None,
+        "next_restart_s": next_restart_s,
+        "scheduled_restarts": BOT_STATE.get("scheduled_restarts"),
+        "last_restart_at": BOT_STATE.get("last_restart_at"),
+        "last_restart_reason": BOT_STATE.get("last_restart_reason"),
         "restarts": BOT_STATE.get("restarts"),
         "last_exit": BOT_STATE.get("last_exit"),
         "chat_log_idle_s": round(_chat_log_idle_seconds(now), 1) if alive else None,
@@ -493,7 +553,8 @@ def main():
         pass
     spam_api._log(
         f"MASJON runner starting: port={cfg['port']} bot_enabled={BOT_ENABLED} "
-        f"keepalive={KEEPALIVE_ENABLED} url={PUBLIC_URL} every={int(KEEPALIVE_INTERVAL)}s"
+        f"keepalive={KEEPALIVE_ENABLED} url={PUBLIC_URL} every={int(KEEPALIVE_INTERVAL)}s "
+        f"bot_restart_every={int(BOT_RESTART_SECONDS)}s"
     )
     app = spam_api.make_app(cfg)
     app.router.add_get("/api/bot/status", _h_bot_status)
