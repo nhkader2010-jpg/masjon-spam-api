@@ -262,6 +262,23 @@ async def _h_audio_helper(request):
     key = str(data.get("key") or "").strip()
     if not (url.startswith("https://") or url.startswith("http://")) or len(key) < 8:
         return web.json_response({"ok": False, "error": "bad payload"}, status=400)
+    # ما نبدلوش الـhelper المخزن إلا إذا الـtunnel الجديد reachable فعلاً من Render
+    try:
+        import aiohttp
+        t0 = time.time()
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=5), trust_env=False) as ses:
+            async with ses.get(url + "/health", headers={"Cache-Control": "no-cache"}) as r:
+                if r.status != 200:
+                    _log(f"audio helper rejected: health HTTP {r.status}")
+                    return web.json_response({"ok": False, "error": f"helper health HTTP {r.status}"}, status=502)
+                hd = await r.json(content_type=None)
+                if not (isinstance(hd, dict) and hd.get("ok")):
+                    _log("audio helper rejected: bad health body")
+                    return web.json_response({"ok": False, "error": "bad helper health"}, status=502)
+        _log(f"audio helper health ok in {time.time() - t0:.2f}s")
+    except Exception as e:
+        _log(f"audio helper rejected: unreachable ({type(e).__name__}: {str(e)[:90]})")
+        return web.json_response({"ok": False, "error": "helper unreachable"}, status=502)
     payload = {"url": url, "key": key, "updated_at": time.time()}
     tmp = HELPER_FILE + ".tmp"
     try:

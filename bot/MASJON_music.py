@@ -665,19 +665,30 @@ def _remote_cfg() -> Optional[Dict]:
     return {"url": url.rstrip("/"), "key": key}
 
 
+_HELPER_BAD = {"url": "", "until": 0.0}
+
+
+def _mark_helper_bad(url: str, seconds: float = 45.0):
+    _HELPER_BAD["url"] = str(url or "").strip().rstrip("/")
+    _HELPER_BAD["until"] = time.time() + seconds
+
+
 def _helper_cfg() -> Optional[Dict]:
     """سيرفر الصوت تاع المالك (PC) عبر tunnel — يتسجل تلقائياً في MASJON_audio_helper.json.
-    إذا الملف قدام أكثر من 10 دقايق (ماوصلش heartbeat) نعتبروه غير متوفر ونرجعو للسيرفر البديل."""
+    إذا الملف قدام أكثر من 90 ثانية (ماوصلش heartbeat صحيح) نعتبروه غير متوفر ونرجعو للسيرفر البديل.
+    وإذا فشل الاتصال بنفس الـURL مؤخراً نتخطاوه مؤقتاً بلا ما نضيّعو 15 ثانية كل مرة."""
     fp = os.path.join(_HERE, "MASJON_audio_helper.json")
     try:
         if not os.path.isfile(fp):
             return None
-        if time.time() - os.path.getmtime(fp) > 600:
+        if time.time() - os.path.getmtime(fp) > 90:
             return None
         d = json.load(open(fp, encoding="utf-8"))
         url = str(d.get("url") or "").strip().rstrip("/")
         key = str(d.get("key") or "").strip()
         if url.startswith("https://") and key:
+            if _HELPER_BAD.get("url") == url and time.time() < float(_HELPER_BAD.get("until") or 0):
+                return None
             return {"url": url, "key": key, "helper": True}
     except Exception:
         pass
@@ -1916,8 +1927,13 @@ class MusicPlayer:
                                    headers={"X-Key": cfg["key"]}) as r:
                     if r.status != 200:
                         _err(f"[YT SERVER] search HTTP {r.status}")
+                        if cfg.get("helper"):
+                            _mark_helper_bad(cfg["url"])
                         return []
                     data = await r.json()
+            if cfg.get("helper"):
+                _HELPER_BAD["url"] = ""
+                _HELPER_BAD["until"] = 0.0
             raw = data.get("results", []) if isinstance(data, dict) else []
             results = []
             for it in (raw if isinstance(raw, list) else []):
@@ -1939,6 +1955,8 @@ class MusicPlayer:
             return results
         except Exception as e:
             _err(f"[YT SERVER] search failed: {e}")
+            if cfg.get("helper"):
+                _mark_helper_bad(cfg["url"])
             return []
 
     async def _remote_fetch_variant(self, cfg: Dict, url: str, vt: str,
