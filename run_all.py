@@ -10,6 +10,7 @@
 - Adds an owner-only status route: GET /api/bot/status (X-API-Key).
 """
 
+import asyncio
 import base64
 import gzip
 import json
@@ -214,6 +215,207 @@ async def _h_bot_status(request):
     })
 
 
+def _diag_host(u):
+    try:
+        from urllib.parse import urlparse
+        return urlparse(u).hostname or "?"
+    except Exception:
+        return "?"
+
+
+async def _diag_run(args, timeout=20):
+    t0 = time.time()
+    proc = None
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            *args, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+            stdin=asyncio.subprocess.DEVNULL)
+        out, err = await asyncio.wait_for(proc.communicate(), timeout)
+        return {"rc": proc.returncode, "dt": round(time.time() - t0, 1),
+                "out": (out or b"").decode("utf-8", "replace"),
+                "err": (err or b"").decode("utf-8", "replace")}
+    except asyncio.TimeoutError:
+        try:
+            if proc is not None and proc.returncode is None:
+                proc.kill()
+        except Exception:
+            pass
+        return {"rc": None, "timeout": True, "dt": round(time.time() - t0, 1), "out": "", "err": ""}
+    except Exception as e:
+        return {"rc": None, "dt": round(time.time() - t0, 1), "out": "", "err": f"{type(e).__name__}: {e}"}
+
+
+async def _diag_get_head(url, headers=None, nbytes=65536, timeout=8):
+    import aiohttp
+    t0 = time.time()
+    try:
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=timeout)) as ses:
+            async with ses.get(url, headers=headers or {}, timeout=aiohttp.ClientTimeout(total=timeout)) as r:
+                got = 0
+                async for ch in r.content.iter_chunked(16384):
+                    got += len(ch)
+                    if got >= nbytes:
+                        break
+                return {"status": r.status, "ct": r.headers.get("Content-Type"),
+                        "bytes": got, "dt": round(time.time() - t0, 1)}
+    except Exception as e:
+        return {"err": f"{type(e).__name__}: {str(e)[:100]}"}
+
+
+_INV_HOSTS = [
+    "https://yt.chocolatemoo53.com", "https://invidious.nerdvpn.de", "https://invidious.tiekoetter.com",
+    "https://inv.nadeko.net", "https://yewtu.be", "https://invidious.privacyredirect.com",
+    "https://invidious.jing.rocks", "https://iv.ggtyler.dev", "https://invidious.f5.si",
+    "https://invidious.materialio.us", "https://invidious.privacydev.net", "https://invidious.darkness.services",
+    "https://invidious.reallyaweso.me", "https://invidious.einfachzocken.eu", "https://iv.melmac.space",
+]
+_PIPED_HOSTS = [
+    "https://pipedapi.kavin.rocks", "https://pipedapi.adminforge.de", "https://api.piped.yt",
+    "https://pipedapi.r4fo.com", "https://pipedapi.reallyaweso.me", "https://pipedapi.leptons.xyz",
+    "https://pipedapi.nosebs.ru", "https://piped-api.lunar.icu", "https://pipedapi.drgns.space",
+    "https://pipedapi.ducks.party", "https://pipedapi.darkness.services", "https://pipedapi.ggtyler.dev",
+    "https://pipedapi.astartes.nl",
+]
+
+
+async def _h_ytdiag(request):
+    import aiohttp
+    q = (request.query.get("q") or "Amr Diab Tamally Maak").strip()
+    tests = set((request.query.get("tests") or "search,yt,sc").split(","))
+    ytdlp = [sys.executable, "-m", "yt_dlp"]
+    res = {"q": q, "py": sys.version.split()[0], "ytdlp_ver": None}
+    v = await _diag_run(ytdlp + ["--version"], 15)
+    res["ytdlp_ver"] = (v.get("out") or "").strip()[:30]
+    vid = (request.query.get("vid") or "").strip()
+    if "search" in tests:
+        r = await _diag_run(ytdlp + [f"ytsearch3:{q}", "--flat-playlist", "--dump-json",
+                                     "--no-warnings", "--socket-timeout", "10"], 30)
+        items = []
+        for line in (r.get("out") or "").splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                d = json.loads(line)
+            except Exception:
+                continue
+            items.append({"id": d.get("id"), "title": (d.get("title") or "")[:70],
+                          "dur": d.get("duration"), "ie": d.get("ie_key")})
+        res["search"] = {"rc": r.get("rc"), "dt": r.get("dt"), "timeout": r.get("timeout"),
+                         "items": items[:3], "err": (r.get("err") or "")[-220:]}
+        if items and items[0].get("id") and not vid:
+            vid = str(items[0]["id"])
+    if not vid:
+        vid = "5HRvBdWaAY4"
+    res["vid"] = vid
+    yt_url = f"https://www.youtube.com/watch?v={vid}"
+    if "yt" in tests:
+        clients = ["", "android_music", "android_vr", "android", "ios", "tv", "tv_embedded",
+                   "web_safari", "web_embedded", "mweb", "web_creator"]
+        sem = asyncio.Semaphore(3)
+
+        async def one_client(cl):
+            async with sem:
+                args = ytdlp + ["-g", "-f", "bestaudio/best", "--no-playlist", "--no-warnings",
+                                "--socket-timeout", "8"]
+                if cl:
+                    args += ["--extractor-args", f"youtube:player_client={cl}"]
+                args += [yt_url]
+                r = await _diag_run(args, 22)
+                lines = [l.strip() for l in (r.get("out") or "").splitlines() if l.strip().startswith("http")]
+                ent = {"client": cl or "default", "rc": r.get("rc"), "timeout": r.get("timeout"), "dt": r.get("dt")}
+                if lines:
+                    ent["host"] = _diag_host(lines[0])
+                    ent["head"] = await _diag_get_head(lines[0], {"User-Agent": "Mozilla/5.0"}, 65536, 8)
+                else:
+                    ent["err"] = " | ".join([x for x in (r.get("err") or "").splitlines() if x.strip()][-2:])[-220:]
+                return ent
+
+        res["yt"] = list(await asyncio.gather(*[one_client(c) for c in clients]))
+    if "sc" in tests:
+        r = await _diag_run(ytdlp + [f"scsearch5:{q}", "--flat-playlist", "--dump-json",
+                                     "--no-warnings", "--socket-timeout", "10"], 30)
+        sc_items = []
+        for line in (r.get("out") or "").splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                d = json.loads(line)
+            except Exception:
+                continue
+            sc_items.append({"id": d.get("id"), "title": (d.get("title") or "")[:70],
+                             "dur": d.get("duration"),
+                             "url": d.get("webpage_url") or d.get("url")})
+        sc_out = {"search": {"rc": r.get("rc"), "dt": r.get("dt"), "timeout": r.get("timeout"),
+                             "items": [{"t": x["title"], "dur": x["dur"], "id": x["id"]} for x in sc_items[:5]],
+                             "err": " | ".join([x for x in (r.get("err") or "").splitlines() if x.strip()][-2:])[-220:]},
+                  "streams": []}
+        for it in sc_items[:3]:
+            target = it.get("url") or ""
+            if not target:
+                continue
+            r2 = await _diag_run(ytdlp + ["-g", "-f", "bestaudio/best", "--no-playlist", "--no-warnings",
+                                          "--socket-timeout", "10", target], 25)
+            lines = [l.strip() for l in (r2.get("out") or "").splitlines() if l.strip().startswith("http")]
+            ent = {"title": it["title"][:40], "dur": it.get("dur"), "rc": r2.get("rc"),
+                   "timeout": r2.get("timeout"), "dt": r2.get("dt")}
+            if lines:
+                ent["host"] = _diag_host(lines[0])
+                ent["head"] = await _diag_get_head(lines[0], {"User-Agent": "Mozilla/5.0"}, 65536, 8)
+            else:
+                ent["err"] = " | ".join([x for x in (r2.get("err") or "").splitlines() if x.strip()][-2:])[-200:]
+            sc_out["streams"].append(ent)
+        res["sc"] = sc_out
+    if "inv" in tests:
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10)) as ses:
+            async def one_inv(base):
+                t0 = time.time()
+                try:
+                    async with ses.get(base.rstrip("/") + f"/api/v1/videos/{vid}",
+                                       timeout=aiohttp.ClientTimeout(total=9)) as r:
+                        if r.status != 200:
+                            return {"base": base, "status": r.status, "dt": round(time.time() - t0, 1)}
+                        d = await r.json(content_type=None)
+                        afs = [f for f in (d.get("adaptiveFormats") or [])
+                               if str(f.get("type", "")).startswith("audio")]
+                        ent = {"base": base, "status": 200, "dt": round(time.time() - t0, 1),
+                               "audio": len(afs), "title": (d.get("title") or "")[:50]}
+                        if afs and afs[-1].get("url"):
+                            ent["head"] = await _diag_get_head(afs[-1]["url"], None, 32768, 8)
+                        return ent
+                except Exception as e:
+                    return {"base": base, "err": f"{type(e).__name__}: {str(e)[:80]}",
+                            "dt": round(time.time() - t0, 1)}
+            res["invidious"] = list(await asyncio.gather(*[one_inv(b) for b in _INV_HOSTS]))
+    if "piped" in tests:
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10)) as ses:
+            async def one_piped(base):
+                t0 = time.time()
+                try:
+                    async with ses.get(base.rstrip("/") + f"/streams/{vid}",
+                                       timeout=aiohttp.ClientTimeout(total=9)) as r:
+                        if r.status != 200:
+                            return {"base": base, "status": r.status, "dt": round(time.time() - t0, 1)}
+                        d = await r.json(content_type=None)
+                        aus = d.get("audioStreams") or []
+                        ent = {"base": base, "status": 200, "dt": round(time.time() - t0, 1),
+                               "audio": len(aus), "title": (d.get("title") or "")[:50]}
+                        pick = None
+                        for a in aus:
+                            if a.get("url") and (pick is None or int(a.get("bitrate") or 0) > int(pick.get("bitrate") or 0)):
+                                pick = a
+                        if pick:
+                            ent["host"] = _diag_host(pick["url"])
+                            ent["head"] = await _diag_get_head(pick["url"], None, 32768, 8)
+                        return ent
+                except Exception as e:
+                    return {"base": base, "err": f"{type(e).__name__}: {str(e)[:80]}",
+                            "dt": round(time.time() - t0, 1)}
+            res["piped"] = list(await asyncio.gather(*[one_piped(b) for b in _PIPED_HOSTS]))
+    return web.json_response(res)
+
+
 def main():
     materialize_bot_data()
     cfg = spam_api.load_config()
@@ -229,6 +431,7 @@ def main():
     )
     app = spam_api.make_app(cfg)
     app.router.add_get("/api/bot/status", _h_bot_status)
+    app.router.add_get("/api/bot/ytdiag", _h_ytdiag)
 
     threading.Thread(target=_keepalive_loop, name="masjon-keepalive", daemon=True).start()
     if BOT_ENABLED:

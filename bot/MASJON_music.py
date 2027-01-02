@@ -429,21 +429,12 @@ _QUERY_STOPWORDS = {
     "by", "ft", "feat", "featuring", "the", "a", "an", "and", "of", "in", "on", "from",
     "مع", "من", "في", "علي", "الى", "يا", "و",
     "يوتيوب", "youtube", "mp3", "تحميل", "download", "تشغيل", "شغل", "play", "رسمي",
-    "حصري", "exclusive", "نسخه", "version", "هي",
-}
-# حروف عربية -> كتابة لاتينية (باش نطابقو عناوين مكتوبة باللاتينية: تزوجت ~ tzawjat)
-_AR_LATIN_MAP = {
-    "ا": "", "ب": "b", "ت": "t", "ث": "th", "ج": "j", "ح": "h", "خ": "kh",
-    "د": "d", "ذ": "dh", "ر": "r", "ز": "z", "س": "s", "ش": "sh", "ص": "s",
-    "ض": "d", "ط": "t", "ظ": "z", "ع": "", "غ": "gh", "ف": "f", "ق": "k",
-    "ك": "k", "ل": "l", "م": "m", "ن": "n", "ه": "h", "و": "w", "ي": "y",
+    "حصري", "exclusive", "نسخه", "version",
 }
 _BAD_VARIANT_WORDS = (
     "remix", "ريمكس", "cover", "slowed", "reverb", "nightcore", "karaoke", "instrumental",
     "sped up", "bass boosted", "8d audio", "بطيء", "مبطيء", "كفر",
 )
-# بادئات عربية/دارجة ملتصقة بالكلمة (و/ف/ب/ل + ال التعريف) باش "ولعراسة" تطابق "العراسة"
-_AR_CLITICS = ("وال", "فال", "بال", "كال", "لل", "ال", "و", "ف", "ب", "ل")
 
 
 def _norm_match_text(s: str) -> str:
@@ -458,176 +449,60 @@ def _norm_match_text(s: str) -> str:
     return re.sub(r"\s+", " ", s).strip()
 
 
-def _ar_token_forms(tok: str) -> set:
-    """الكلمة + أشكالها بلا بادئات ملتصقة (ولعراسة -> لعراسة -> عراسة)."""
-    forms = {tok}
-    for _ in range(2):
-        for base in list(forms):
-            for p in _AR_CLITICS:
-                if base.startswith(p) and len(base) - len(p) >= 3:
-                    forms.add(base[len(p):])
-    return forms
-
-
-def _edit_le1(a: str, b: str) -> bool:
-    """اختلاف حرف واحد على الأكثر (تغيير/زيادة/نقصان) بين كلمتين."""
-    if a == b:
-        return True
-    la, lb = len(a), len(b)
-    if abs(la - lb) > 1:
-        return False
-    i = j = diff = 0
-    while i < la and j < lb:
-        if a[i] == b[j]:
-            i += 1
-            j += 1
-            continue
-        diff += 1
-        if diff > 1:
-            return False
-        if la == lb:
-            i += 1
-            j += 1
-        elif la > lb:
-            i += 1
-        else:
-            j += 1
-    diff += (la - i) + (lb - j)
-    return diff <= 1
-
-
-def _ar_latin_skeleton(tok: str) -> str:
-    s = "".join(_AR_LATIN_MAP.get(ch, "") for ch in tok)
-    return re.sub(r"(.)\1+", r"\1", s)
-
-
-def _latin_skeleton(tok: str) -> str:
-    s = unicodedata.normalize("NFKD", tok.lower())
-    s = "".join(ch for ch in s if not unicodedata.combining(ch))
-    s = "".join(ch for ch in s if "a" <= ch <= "z")
-    s = "".join(ch for ch in s if ch not in "aeiou")
-    return re.sub(r"(.)\1+", r"\1", s)
-
-
-def _translit_similar(ar: str, lat: str) -> bool:
-    """تشابه نطقي عربي/لاتيني للكلمات الطويلة فقط (تزوجت ~ tzawjat)."""
-    if len(ar) < 5 or len(lat) < 4:
-        return False
-    sa, sl = _ar_latin_skeleton(ar), _latin_skeleton(lat)
-    if len(sa) < 3 or len(sl) < 3 or sa[0] != sl[0]:
-        return False
-    if sa == sl:
-        return True
-    return abs(len(sa) - len(sl)) <= 1 and _edit_le1(sa, sl)
-
-
-def _tok_similar(a: str, b: str) -> bool:
-    """مقارنة كلمتين: تطابق، احتواء، بلا بادئات، اختلاف حرف واحد، ولا نطق عربي/لاتيني."""
-    if not a or not b:
-        return False
-    a_ar = any("\u0600" <= ch <= "\u06FF" for ch in a)
-    b_ar = any("\u0600" <= ch <= "\u06FF" for ch in b)
-    if a_ar != b_ar:
-        ar, lat = (a, b) if a_ar else (b, a)
-        if _translit_similar(ar, lat):
-            return True
-    for fa in _ar_token_forms(a):
-        for fb in _ar_token_forms(b):
-            if fa == fb or fa in fb or (len(fb) >= 3 and fb in fa):
-                return True
-            if (len(fa) >= 5 and len(fb) >= 5 and fa[0] == fb[0]
-                    and abs(len(fa) - len(fb)) <= 1 and _edit_le1(fa, fb)):
-                return True
-    return False
-
-
-def _query_tokens(s: str) -> List[str]:
-    out: List[str] = []
+def _track_tokens(s: str) -> set:
+    out = set()
     for tok in re.findall(r"[a-z0-9\u0600-\u06FF]+", _norm_match_text(s)):
         if len(tok) < 2 or tok in _QUERY_STOPWORDS:
             continue
-        if tok not in out:
-            out.append(tok)
+        out.add(tok)
     return out
-
-
-def _track_tokens(s: str) -> set:
-    return set(_query_tokens(s))
-
-
-def _track_match_info(query: str, title: str):
-    """(نسبة التطابق، الكلمات الناقصة) — كلمات الطلب المهمة اللي ماكانتش في العنوان."""
-    q = _query_tokens(query)
-    if not q:
-        return 0.0, []
-    t = _track_tokens(title)
-    if not t:
-        return 0.0, list(q)
-    missing = [tok for tok in q if not any(_tok_similar(tok, tt) for tt in t)]
-    return (len(q) - len(missing)) / len(q), missing
 
 
 def _track_match_score(query: str, title: str) -> float:
     """نسبة كلمات الأغنية (المهمة) اللي كاينة في العنوان — 0.0 حتى 1.0."""
-    return _track_match_info(query, title)[0]
-
-
-def _result_rank_score(query: str, r: Dict) -> float:
-    nq = _norm_match_text(query)
-    nt = _norm_match_text(str(r.get("title") or ""))
-    q_is_variant = any(w in nq for w in _BAD_VARIANT_WORDS) or ("live" in nq) or ("حفل" in nq)
-    score = _track_match_score(query, str(r.get("title") or ""))
-    if nq and (nq in nt or nt in nq):
-        score += 0.5
-    if not q_is_variant:
-        if any(w in nt for w in _BAD_VARIANT_WORDS):
-            score -= 0.45
-        if "live" in nt or "حفله" in nt or "حفلة" in nt:
-            score -= 0.15
-    if r.get("live"):
-        score -= 0.5
-    return score
+    q = _track_tokens(query)
+    if not q:
+        return 0.0
+    t = _track_tokens(title)
+    if not t:
+        return 0.0
+    hit = 0
+    for tok in q:
+        if any(tok == tt or tok in tt or (len(tt) >= 3 and tt in tok) for tt in t):
+            hit += 1
+    return hit / len(q)
 
 
 def _rank_results(query: str, results: List[Dict]) -> List[Dict]:
     """ترتيب نتائج البحث حسب تطابقها مع الطلب (مع عقوبة للريمكس/الكوفر/اللايف)."""
     if not results:
         return []
-    scored = [(_result_rank_score(query, r), -idx, r) for idx, r in enumerate(results)]
+    nq = _norm_match_text(query)
+    q_is_variant = any(w in nq for w in _BAD_VARIANT_WORDS) or ("live" in nq) or ("حفل" in nq)
+    scored = []
+    for idx, r in enumerate(results):
+        title = str(r.get("title") or "")
+        nt = _norm_match_text(title)
+        score = _track_match_score(query, title)
+        if nq and (nq in nt or nt in nq):
+            score += 0.5
+        if not q_is_variant:
+            if any(w in nt for w in _BAD_VARIANT_WORDS):
+                score -= 0.45
+            if "live" in nt or "حفله" in nt or "حفلة" in nt:
+                score -= 0.15
+        if r.get("live"):
+            score -= 0.5
+        scored.append((score, -idx, r))
     scored.sort(key=lambda x: (x[0], x[1]), reverse=True)
     return [r for _, _, r in scored]
 
 
-def _select_exact_results(query: str, results: List[Dict]) -> List[Dict]:
-    """النتائج اللي فيها كل كلمات الطلب المهمة (تطابق كامل)."""
+def _select_best_results(query: str, results: List[Dict]) -> List[Dict]:
+    """النتائج اللي فيها كل كلمات الطلب المهمة (باش ما نشغّلوش أغنية أخرى لنفس الفنان)."""
     ranked = _rank_results(query, results)
     return [r for r in ranked
             if _track_match_score(query, str(r.get("title") or "")) >= 0.999]
-
-
-def _select_best_results(query: str, results: List[Dict]) -> List[Dict]:
-    """النتائج المؤكدة. إذا ماكانش تطابق كامل: نقبلو غير نتيجة قريبة بزاف (≥0.75)
-    والناقص فيها كلمات قصيرة (≤3 حروف) وبلا ريمكس/لايف — باش ما نشغّلوش أغنية أخرى."""
-    exact = _select_exact_results(query, results)
-    if exact:
-        return exact
-    if not results:
-        return []
-    out = []
-    q = _query_tokens(query)
-    for r in _rank_results(query, results):
-        title = str(r.get("title") or "")
-        raw, missing = _track_match_info(query, title)
-        if raw < 0.75 or not missing:
-            continue
-        if any(len(tok) > 3 for tok in missing):
-            continue
-        if _result_rank_score(query, r) < 0.6:
-            continue
-        if not any(len(tok) >= 4 for tok in q if tok not in missing):
-            continue
-        out.append(r)
-    return out[:3]
 
 
 def _song_query_alt(query: str) -> List[str]:
@@ -640,29 +515,20 @@ def _song_query_alt(query: str) -> List[str]:
     noise = {"اغنيه", "اغنية", "اغاني", "song", "official", "audio", "video", "music",
              "lyrics", "lyric", "كلمات", "فيديو", "كليب", "clip", "يوتيوب", "youtube", "mp3",
              "تحميل", "download", "تشغيل", "شغل", "play", "رسمي", "حصري", "exclusive", "جديد", "جديده"}
-
-    def _add(cand: str):
-        cand = re.sub(r"\s+", " ", str(cand or "").strip())
-        if cand and cand not in alts and _norm_match_text(cand) != _norm_match_text(q):
-            alts.append(cand)
-
     words = [w for w in q.split(" ") if w and _norm_match_text(w) not in noise]
     cleaned = " ".join(words).strip()
-    # "يا ليت" / "يا ريت" / "ياليت" -> "ياريت" (كثير من العناوين مكتوبة هكذا)
-    merged = re.sub(r"(?<!\S)يا\s*(?:ليت|ريت)(?!\S)", "ياريت", cleaned or q)
-    merged = re.sub(r"(?<!\S)ياليت(?!\S)", "ياريت", merged)
-    _add(merged)
-    _add(cleaned)
-    base = cleaned or q
-    if " - " in base:
-        parts = [p.strip() for p in base.split(" - ") if p.strip()]
+    if cleaned and _norm_match_text(cleaned) != _norm_match_text(q):
+        alts.append(cleaned)
+    # إذا كتب المستخدم "الفنان - الأغنية" أو العكس، نجربو الجزئين
+    if " - " in cleaned:
+        parts = [p.strip() for p in cleaned.split(" - ") if p.strip()]
         if len(parts) == 2:
-            _add(f"{parts[1]} {parts[0]}")
-    else:
-        w = base.split(" ")
-        if len(w) >= 3:
-            _add(" ".join(w[1:] + w[:1]))
-    return alts[:2]
+            alts.append(f"{parts[1]} {parts[0]}")
+    out = []
+    for a in alts:
+        if a and a not in out and _norm_match_text(a) != _norm_match_text(q):
+            out.append(a)
+    return out[:2]
 
 
 async def _probe_audio_duration(path: str) -> Optional[float]:
@@ -1523,20 +1389,11 @@ class MusicPlayer:
 
             async def pump():
                 try:
-                    last_sig = None
                     while True:
                         ev = await rx_event(reader)
                         events.append(ev)
                         try:
-                            inner = ev.get(1) if isinstance(ev, dict) else None
-                            # نتجاهلو أحداث الصوت الروتينية (type=9 بلا معنى) باش اللوغ ما يتعمّرش
-                            quiet = (isinstance(inner, dict) and inner.get(1) == 9
-                                     and all((k == 1 or v in (0, None, "", [])) for k, v in inner.items()))
-                            if not quiet:
-                                sig = json.dumps(ev, ensure_ascii=False, default=str, sort_keys=True)[:320]
-                                if sig != last_sig:
-                                    _log(f"voice event: {sig}")
-                                    last_sig = sig
+                            _log(f"voice event: {json.dumps(ev, ensure_ascii=False, default=str)[:320]}")
                         except Exception:
                             pass
                         if len(events) > 200:
@@ -2764,32 +2621,23 @@ class MusicPlayer:
         valid = _playable(raw_results)
         # نختارو غير النتائج اللي فيها اسم الأغنية/الفنان اللي طلبو المستخدم (ماشي أول نتيجة على العميان)
         matched = valid if is_url_q else _select_best_results(query, valid)
-        if not is_url_q:
-            exact_hit = bool(_select_exact_results(query, matched))
-            if not exact_hit:
-                for alt_q in _song_query_alt(query):
-                    if token != self._play_token:
-                        return
-                    _log(f"[YT SERVER] weak results; retry search q={alt_q[:50]!r}")
-                    more = _playable(await self.search_youtube(alt_q))
-                    if not more:
-                        continue
-                    more_exact = (_select_exact_results(alt_q, more)
-                                  or _select_exact_results(query, more))
-                    if more_exact:
-                        matched = more_exact
-                        break
-                    if not matched:
-                        matched = (_select_best_results(query, more)
-                                   or _select_best_results(alt_q, more))
+        if not matched and not is_url_q:
+            for alt_q in _song_query_alt(query):
+                if token != self._play_token:
+                    return
+                _log(f"[YT SERVER] weak results; retry search q={alt_q[:50]!r}")
+                more = _playable(await self.search_youtube(alt_q))
+                matched = _select_best_results(alt_q, more) or _select_best_results(query, more)
+                if matched:
+                    break
         if token != self._play_token:
             return
         self.seed_title, self._reply = query, reply
         first = None
         path = None
         if cfg:
-            # matched: نتائج مؤكدة/قريبة بزاف فيها كلمات الطلب. ماكانش → ما نشغّلوش أغنية على العميان.
-            for cand in matched[:4]:
+            # matched: نتائج مؤكدة فيها كلمات الطلب. إذا ماكانتش: نجربو تحميل مباشر بعنوان الطلب ونتحققو من المدة.
+            for cand in matched[:3]:
                 if token != self._play_token:
                     return
                 _log(f"[YT SERVER] try matched id={cand.get('id')} title={str(cand.get('title'))[:70]!r}")
@@ -2799,6 +2647,16 @@ class MusicPlayer:
                     first, path = cand, p
                     break
                 _log(f"[YT SERVER] candidate failed id={cand.get('id')} q={query[:30]!r}")
+            if not path and not matched and not is_url_q:
+                fallback_url = (valid[0]["url"] if valid else "https://www.youtube.com/watch?v=AAAAAAAAAAA")
+                _log(f"[YT SERVER] no matching title; direct title try q={query[:60]!r}")
+                p = await self._remote_download(cfg, fallback_url, query, expected_duration=None)
+                if p:
+                    dur = getattr(self, "_last_download_duration", None)
+                    first = {"id": "q" + hashlib.md5(query.encode("utf-8")).hexdigest()[:10],
+                             "title": query.strip(), "url": fallback_url,
+                             "duration": int(dur) if dur else None, "live": False}
+                    path = p
             if token != self._play_token:
                 if path:
                     _remove_path(path)
@@ -2808,7 +2666,6 @@ class MusicPlayer:
                 self.current = None
                 self._save_state()
                 if not matched and not is_url_q:
-                    _log(f"[YT SERVER] no match q={query[:60]!r} valid={len(valid)}")
                     await reply(_m(TH.err(
                         f"ما لقيناش «{_clean_track_title(query, 30)}» بالضبط. جرّب تكتب اسم الأغنية + اسم الفنان.")))
                 else:
@@ -2816,16 +2673,12 @@ class MusicPlayer:
                 return
         if not path:
             if first is None:
-                pool = matched
+                pool = matched or valid
                 if not pool:
                     self.mode = "off"
                     self.current = None
                     self._save_state()
-                    if not is_url_q:
-                        await reply(_m(TH.err(
-                            f"ما لقيناش «{_clean_track_title(query, 30)}» بالضبط. جرّب تكتب اسم الأغنية + اسم الفنان.")))
-                    else:
-                        await reply(_m(TH.err("ما لقيناش نتيجة قابلة للتشغيل. جرّب اسم أغنية آخر.")))
+                    await reply(_m(TH.err("ما لقيناش نتيجة قابلة للتشغيل. جرّب اسم أغنية آخر.")))
                     return
                 first = pool[0]
             path = await self.download_audio(first["url"], title=first["title"],
