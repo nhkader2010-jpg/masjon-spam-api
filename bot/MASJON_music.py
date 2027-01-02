@@ -1951,8 +1951,14 @@ class MusicPlayer:
         tmp_dir = tempfile.mkdtemp(prefix="MASJON_music_")
         got = 0
         try:
+            params = {"url": url, "title": vt}
+            if expected_duration:
+                try:
+                    params["dur"] = str(int(float(expected_duration)))
+                except Exception:
+                    pass
             async with aiohttp.ClientSession(timeout=timeout) as ses:
-                async with ses.get(cfg["url"] + "/audio", params={"url": url, "title": vt},
+                async with ses.get(cfg["url"] + "/audio", params=params,
                                    headers={"X-Key": cfg["key"]}) as r:
                     if r.status != 200:
                         body = (await r.text())[:150].replace("\n", " ")
