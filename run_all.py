@@ -34,6 +34,7 @@ CHAT_LOG = os.path.join(BOT_DIR, "MASJON_chat_log.txt")
 LAG_LOG = os.path.join(BOT_DIR, "MASJON_lag_log.txt")
 MUSIC_LOG = os.path.join(BOT_DIR, "MASJON_music_log.txt")
 HELPER_FILE = os.path.join(BOT_DIR, "MASJON_audio_helper.json")
+BOT_ADMINS_FILE = os.path.join(BOT_DIR, "MASJON_admins.json")
 
 BOT_ENABLED = str(os.environ.get("BOT_ENABLED", "1")).strip().lower() not in ("0", "false", "no", "off")
 KEEPALIVE_ENABLED = str(os.environ.get("KEEPALIVE_ENABLED", "1")).strip().lower() not in ("0", "false", "no", "off")
@@ -253,6 +254,17 @@ def _helper_info():
         return {"url": None, "age_s": None, "fresh": False}
 
 
+def _bot_admins_info():
+    try:
+        d = json.load(open(BOT_ADMINS_FILE, encoding="utf-8"))
+        items = d.get("admins") if isinstance(d, dict) else d
+        if isinstance(items, list):
+            return [str(x).strip() for x in items if str(x).strip().isdigit()]
+    except Exception:
+        pass
+    return []
+
+
 async def _h_audio_helper(request):
     try:
         data = await request.json()
@@ -333,6 +345,12 @@ async def _h_bot_status(request):
     next_restart_s = None
     if alive and started and BOT_RESTART_SECONDS > 0:
         next_restart_s = max(0, round(started + BOT_RESTART_SECONDS - now, 1))
+    try:
+        chat_lines = int(request.query.get("chat_lines", "80"))
+    except Exception:
+        chat_lines = 80
+    chat_lines = max(1, min(1000, chat_lines))
+    chat_max_chars = min(120000, max(12000, chat_lines * 300))
     return web.json_response({
         "ok": True,
         "bot_enabled": BOT_ENABLED,
@@ -352,7 +370,8 @@ async def _h_bot_status(request):
         "keepalive_interval_s": KEEPALIVE_INTERVAL,
         "server_time": time.strftime("%Y-%m-%d %H:%M:%S"),
         "audio_helper": _helper_info(),
-        "chat_log_tail": _tail(CHAT_LOG, 80, 12000, skip=("RX pkt type=",)),
+        "bot_admins": _bot_admins_info(),
+        "chat_log_tail": _tail(CHAT_LOG, chat_lines, chat_max_chars, skip=("RX pkt type=",)),
         "lag_log_tail": _tail(LAG_LOG, 25, 4500),
         "music_log_tail": _tail(MUSIC_LOG, 140, 14000, skip=("voice event:",)),
     })

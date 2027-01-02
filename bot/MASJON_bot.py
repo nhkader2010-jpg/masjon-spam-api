@@ -131,9 +131,7 @@ region = None
 # empty ("") slots are ignored; fill in a UID when needed
 # ═══════════════════════════════════════════════════════════════
 ADMIN_LIST = [
-    ("8072464210", "male"),    # ⚠️ Admin 1 (main/owner) — المالك
-    ("2163638507", "male"),    # Admin 2
-    ("13424165613", "female"), # Admin 3
+    ("8072464210", "male"),    # ⚠️ المالك (الأدمنز الآخرين كيتزادو بـ/addadmin)
 ]
 ADMIN_UIDS = {u: g for u, g in ADMIN_LIST if u}
 
@@ -141,11 +139,12 @@ admin_uid = next(iter(ADMIN_UIDS), "8072464210")   # main admin/owner (for legac
 
 
 def is_admin_uid(check_uid):
-    return str(check_uid) in ADMIN_UIDS
+    # كل الأدمنز (المالك + اللي مضافين بـ/addadmin) من نفس القائمة باش الحذف يخدم 100%
+    return is_bot_admin(check_uid)
 
 
 def admin_honorific(check_uid):
-    gender = ADMIN_UIDS.get(str(check_uid), "male")
+    gender = ADMIN_UIDS.get(str(check_uid).strip(), "male")
     return "أستاذتي" if gender == "female" else "أستاذي"
 
 
@@ -155,8 +154,9 @@ BOT_ADMIN_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "MASJO
 
 def _load_bot_admins():
     out = set()
+    had_file = os.path.exists(BOT_ADMIN_FILE)
     try:
-        if os.path.exists(BOT_ADMIN_FILE):
+        if had_file:
             with open(BOT_ADMIN_FILE, "r", encoding="utf-8") as _f:
                 data = json.load(_f)
             items = data.get("admins") if isinstance(data, dict) else data
@@ -167,12 +167,13 @@ def _load_bot_admins():
                         out.add(u)
     except Exception as e:
         _chat_log(f"admins load error: {e!r}")
-    # بذرة اختيارية من متغير البيئة (مفصولة بفواصل) — تفيد بعد إعادة النشر
-    env_raw = os.environ.get("MASJON_BOT_ADMINS") or os.environ.get("BOT_ADMIN_UIDS") or ""
-    for part in env_raw.replace(";", ",").replace(" ", ",").split(","):
-        u = part.strip()
-        if u.isdigit() and u != OWNER_UID:
-            out.add(u)
+    # بذرة اختيارية من متغير البيئة غير إلا ما كان الملف ما زال ما تخلقش (باش الحذف يبقى دائم)
+    if not had_file:
+        env_raw = os.environ.get("MASJON_BOT_ADMINS") or os.environ.get("BOT_ADMIN_UIDS") or ""
+        for part in env_raw.replace(";", ",").replace(" ", ",").split(","):
+            u = part.strip()
+            if u.isdigit() and u != OWNER_UID:
+                out.add(u)
     return out
 
 
@@ -183,6 +184,11 @@ def _save_bot_admins():
     path = BOT_ADMIN_FILE + ".tmp"
     with open(path, "w", encoding="utf-8") as _f:
         json.dump({"admins": sorted(BOT_ADMINS)}, _f, ensure_ascii=False, indent=2)
+        _f.flush()
+        try:
+            os.fsync(_f.fileno())
+        except Exception:
+            pass
     os.replace(path, BOT_ADMIN_FILE)
 
 
@@ -1675,7 +1681,7 @@ async def TcPChaT(ip, port, AutHToKen, key, iv, ready_event, region,
                         _help_pages = [h_user, h5]
                         if is_owner_uid(uid):
                             _help_pages = [h_user, h_owner, h_spam, h5]
-                        elif uid in BOT_ADMINS:
+                        elif is_bot_admin(uid):
                             _help_pages = [h_user, h_spam, h5]
                         for m in _help_pages:
                             try:
@@ -1689,15 +1695,23 @@ async def TcPChaT(ip, port, AutHToKen, key, iv, ready_event, region,
                     # إدارة الأدمنز (المالك فقط): /addadmin /deladmin /admins
                     # ═══════════════════════════════════════════════
                     elif inPuTMsG.strip().split()[:1] and inPuTMsG.strip().split()[0].lower().split("@")[0] in (
-                            '/addadmin', '/deladmin', '/admins', '/adminlist'):
+                            '/addadmin', '/adminadd', '/addad',
+                            '/deladmin', '/removeadmin', '/adminremove', '/unadmin',
+                            '/admins', '/adminlist'):
                         _admin_cmd = inPuTMsG.strip().split()[0].lower().split("@")[0]
                         _admin_args = inPuTMsG.strip().split()[1:]
-                        async def _admin_reply(_text, _XX=XX, _uid=uid, _cid=chat_id):
-                            await safe_send_message(_XX, _text, _uid, _cid, key, iv)
+                        if _admin_cmd in ('/addadmin', '/adminadd', '/addad'):
+                            _admin_action = 'add'
+                        elif _admin_cmd in ('/deladmin', '/removeadmin', '/adminremove', '/unadmin'):
+                            _admin_action = 'del'
+                        else:
+                            _admin_action = 'list'
+                        async def _admin_reply(_text, _XX=XX, _uid=uid, _cid=chat_id, _K=key, _V=iv):
+                            await safe_send_message(_XX, _text, _uid, _cid, _K, _V)
                         if not is_owner_uid(uid):
-                            _chat_log("admin mgmt denied (not owner)")
-                            asyncio.create_task(_admin_reply(TH.err("هذا الأمر خاص بالمالك فقط.")))
-                        elif _admin_cmd in ('/admins', '/adminlist'):
+                            _chat_log(f"admin mgmt denied (not owner) cmd={_admin_cmd} uid={uid}")
+                            asyncio.create_task(_admin_reply(TH.err("هذا الأمر خاص بالمالك فقط (8072464210).")))
+                        elif _admin_action == 'list':
                             _lines = [TH.title("أدمنز البوت", "🛡️", TH.VIOLET),
                                       TH.bullet(f"المالك: {OWNER_UID}", mark="◆", mark_color=TH.GOLD)]
                             if BOT_ADMINS:
@@ -1708,20 +1722,28 @@ async def TcPChaT(ip, port, AutHToKen, key, iv, ready_event, region,
                             _lines.append(TH.note("الأدمنز يقدرو يستعملو السبام واللاغ فقط (بلا /on /off وطلبات الصداقة)."))
                             asyncio.create_task(_admin_reply("\n".join(_lines)))
                         else:
-                            _tgt = _admin_args[0].strip() if _admin_args else ""
-                            if not _tgt.isdigit():
+                            _tgt = ""
+                            for _arg in _admin_args:
+                                _cand = _arg.strip().lstrip("@")
+                                if _cand.isdigit():
+                                    _tgt = _cand
+                                    break
+                            if not _tgt:
                                 _txt = TH.err(f"الطريقة: {_admin_cmd} <uid>")
                                 asyncio.create_task(_admin_reply(_txt))
                             elif _tgt == OWNER_UID:
-                                asyncio.create_task(_admin_reply(TH.info("المالك ما يحتاجش يزاد أدمن 😄")))
-                            elif _admin_cmd == '/addadmin':
+                                if _admin_action == 'del':
+                                    asyncio.create_task(_admin_reply(TH.info("المالك ما يتحيدش من الأدمنز 😄")))
+                                else:
+                                    asyncio.create_task(_admin_reply(TH.info("المالك ما يحتاجش يزاد أدمن 😄")))
+                            elif _admin_action == 'add':
                                 if _tgt in BOT_ADMINS:
                                     asyncio.create_task(_admin_reply(TH.info(f"الأدمن {_tgt} مضاف من قبل.")))
                                 else:
                                     BOT_ADMINS.add(_tgt)
                                     try:
                                         _save_bot_admins()
-                                        _chat_log(f"admin added: {_tgt}")
+                                        _chat_log(f"admin added: {_tgt} admins={sorted(BOT_ADMINS)}")
                                         asyncio.create_task(_admin_reply("\n".join([
                                             TH.title("إضافة أدمن", "🛡️", TH.VIOLET),
                                             TH.ok(f"تزاد أدمن: {_tgt}"),
@@ -1738,10 +1760,11 @@ async def TcPChaT(ip, port, AutHToKen, key, iv, ready_event, region,
                                     BOT_ADMINS.discard(_tgt)
                                     try:
                                         _save_bot_admins()
-                                        _chat_log(f"admin removed: {_tgt}")
+                                        _chat_log(f"admin removed: {_tgt} admins={sorted(BOT_ADMINS)}")
                                         asyncio.create_task(_admin_reply("\n".join([
                                             TH.title("حذف أدمن", "🛡️", TH.VIOLET),
                                             TH.ok(f"تحيد الأدمن: {_tgt}"),
+                                            TH.note("ما بقاش يقدر يستعمل أوامر الأدمنز."),
                                         ])))
                                     except Exception as _e:
                                         BOT_ADMINS.add(_tgt)
