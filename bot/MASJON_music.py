@@ -665,6 +665,25 @@ def _remote_cfg() -> Optional[Dict]:
     return {"url": url.rstrip("/"), "key": key}
 
 
+def _helper_cfg() -> Optional[Dict]:
+    """سيرفر الصوت تاع المالك (PC) عبر tunnel — يتسجل تلقائياً في MASJON_audio_helper.json.
+    إذا الملف قدام أكثر من 10 دقايق (ماوصلش heartbeat) نعتبروه غير متوفر ونرجعو للسيرفر البديل."""
+    fp = os.path.join(_HERE, "MASJON_audio_helper.json")
+    try:
+        if not os.path.isfile(fp):
+            return None
+        if time.time() - os.path.getmtime(fp) > 600:
+            return None
+        d = json.load(open(fp, encoding="utf-8"))
+        url = str(d.get("url") or "").strip().rstrip("/")
+        key = str(d.get("key") or "").strip()
+        if url.startswith("https://") and key:
+            return {"url": url, "key": key, "helper": True}
+    except Exception:
+        pass
+    return None
+
+
 def _is_bot_block(text: str) -> bool:
     low = (text or "").lower()
     return "not a bot" in low or "sign in to confirm" in low or "cookies" in low and "sign in" in low
@@ -1923,10 +1942,12 @@ class MusicPlayer:
             return []
 
     async def _remote_fetch_variant(self, cfg: Dict, url: str, vt: str,
-                                    expected_duration=None, on_progress=None) -> Optional[str]:
+                                    expected_duration=None, on_progress=None,
+                                    timeout_total: Optional[float] = None) -> Optional[str]:
         """تحميل نسخة وحدة من السيرفر البديل + التحقق من مدتها (رفض الـpreview/الأغنية الغالطة)."""
         import aiohttp
-        timeout = aiohttp.ClientTimeout(total=DOWNLOAD_TIMEOUT_SECONDS + 120)
+        timeout = aiohttp.ClientTimeout(total=timeout_total or (DOWNLOAD_TIMEOUT_SECONDS + 120))
+        label = "helper" if cfg.get("helper") else "remote"
         tmp_dir = tempfile.mkdtemp(prefix="MASJON_music_")
         got = 0
         try:
@@ -1935,7 +1956,7 @@ class MusicPlayer:
                                    headers={"X-Key": cfg["key"]}) as r:
                     if r.status != 200:
                         body = (await r.text())[:150].replace("\n", " ")
-                        _log(f"[YT SERVER] audio try failed: HTTP {r.status} title={vt!r} | {body}"[:220])
+                        _log(f"[YT SERVER] audio try failed ({label}): HTTP {r.status} title={vt!r} | {body}"[:220])
                         shutil.rmtree(tmp_dir, ignore_errors=True)
                         return None
                     ext = re.sub(r"[^a-z0-9]", "", (r.headers.get("X-Ext") or "m4a").lower()) or "m4a"
@@ -1960,28 +1981,52 @@ class MusicPlayer:
                 shutil.rmtree(tmp_dir, ignore_errors=True)
                 return None
             self._last_download_duration = dur
-            _log(f"[YT SERVER] audio OK title={vt!r} size={got} dur={dur}")
+            _log(f"[YT SERVER] audio OK ({label}) title={vt!r} size={got} dur={dur}")
             return path
         except asyncio.CancelledError:
             shutil.rmtree(tmp_dir, ignore_errors=True)
             raise
         except Exception as e:
-            _err(f"[YT SERVER] download failed title={vt!r}: {e}")
+            _err(f"[YT SERVER] download failed ({label}) title={vt!r}: {e}")
             shutil.rmtree(tmp_dir, ignore_errors=True)
             return None
 
-    async def _remote_download(self, cfg: Dict, url: str, title: str, on_progress=None,
-                               extra_titles=None, expected_duration=None) -> Optional[str]:
-        self._last_download_duration = None
+    async def _remote_download_server(self, cfg: Dict, url: str, title: str, on_progress=None,
+                                      extra_titles=None, expected_duration=None) -> Optional[str]:
         variants = _remote_title_variants(title, extra_titles) or [""]
+        is_helper = bool(cfg.get("helper"))
+        if is_helper:
+            # الهيلبر (PC المالك) كي ياخذ رابط يوتيوب حقيقي يستعملوه مباشرة؛ variant واحد يكفي
+            variants = variants[:1]
         last_info = ""
         for vt in variants:
-            path = await self._remote_fetch_variant(cfg, url, vt, expected_duration, on_progress)
+            path = await self._remote_fetch_variant(
+                cfg, url, vt, expected_duration, on_progress,
+                timeout_total=(150 if is_helper else None))
             if path:
                 return path
             last_info = f"title={vt!r}"
         if last_info:
-            _err(f"[YT SERVER] all audio attempts failed | {last_info[:150]}")
+            _err(f"[YT SERVER] all audio attempts failed ({'helper' if is_helper else 'remote'}) | {last_info[:150]}")
+        return None
+
+    async def _remote_download(self, cfg: Dict, url: str, title: str, on_progress=None,
+                               extra_titles=None, expected_duration=None) -> Optional[str]:
+        self._last_download_duration = None
+        servers: List[Dict] = []
+        helper = _helper_cfg()
+        if helper:
+            servers.append(helper)
+        if cfg and not any(s.get("url") == cfg.get("url") for s in servers):
+            servers.append(cfg)
+        if not servers:
+            return None
+        for srv in servers:
+            path = await self._remote_download_server(srv, url, title, on_progress,
+                                                      extra_titles=extra_titles,
+                                                      expected_duration=expected_duration)
+            if path:
+                return path
         return None
 
     async def _local_search_youtube(self, query: str) -> List[Dict]:
@@ -2049,9 +2094,16 @@ class MusicPlayer:
         query = (query or "").strip()
         if not query:
             return []
+        # سيرفر المالك (PC) أولاً = نفس نتائج البحث تاع البوت القديم، ثم السيرفر البديل
+        helper = _helper_cfg()
+        if helper:
+            results = await self._remote_search(query, helper)
+            if results:
+                _log(f"[YT SERVER] search OK helper ({len(results)} results) q={query[:40]!r}")
+                return results
+            _log("سيرفر الهيلبر ما لقاش نتائج - نجرب السيرفر البديل")
         cfg = _remote_cfg()
         if cfg:
-            # Render/الداتاسنتر محجوب من يوتيوب: السيرفر البديل أولاً
             results = await self._remote_search(query, cfg)
             if results:
                 _log(f"[YT SERVER] search OK ({len(results)} results) q={query[:40]!r}")
@@ -2124,8 +2176,8 @@ class MusicPlayer:
         last_err = ""
         blocked = False
         remote_tried = False
-        # 0) السيرفر البديل (MASJON_YT_API_URL/KEY): Render محجوب من يوتيوب، نستعملوه أولاً
-        cfg = _remote_cfg() if use_remote else None
+        # 0) سيرفر المالك (helper) ثم السيرفر البديل (MASJON_YT_API_URL/KEY): Render محجوب من يوتيوب
+        cfg = (_helper_cfg() or _remote_cfg()) if use_remote else None
         if cfg and token == self._play_token:
             remote_tried = True
             _log(f"[YT SERVER] downloading via remote server: {title or url}"[:160])
@@ -2213,7 +2265,7 @@ class MusicPlayer:
         if blocked and not _cookies_file():
             _err("[YT DOWNLOAD] يوتيوب يحظر هذا الاتصال. الحل: صدّر كوكيز يوتيوب (Netscape) "
                  "إلى ملف MASJON_cookies.txt بجانب main.py ثم نفّذ: pip install -U yt-dlp")
-        cfg = _remote_cfg() if (use_remote and not remote_tried) else None
+        cfg = ((_helper_cfg() or _remote_cfg())) if (use_remote and not remote_tried) else None
         if cfg and token == self._play_token:
             _log("فشل التحميل المحلي - نجرب السيرفر البديل")
             path = await self._remote_download(cfg, url, title, on_progress, extra_titles=extra_titles,
@@ -2588,7 +2640,7 @@ class MusicPlayer:
         # ── الطريق السريع: بحث + استخراج رابط الصوت المباشر بنداء واحد ثم بث فوري بلا تحميل ──
         # مع السيرفر البديل (Render): نتخطاو يوتيوب المحلي المحجوب ونمشيو مباشرة للبحث/التحميل عبر السيرفر
         fast = None
-        if not _remote_cfg():
+        if not (_remote_cfg() or _helper_cfg()):
             t_fast = time.monotonic()
             fast = await self._resolve_direct(query)
             if token != self._play_token:
@@ -2609,7 +2661,7 @@ class MusicPlayer:
             self._start_engine()
             return
         # ── الطريق الاحتياطي: بحث عادي ثم تحميل الملف ──
-        cfg = _remote_cfg()
+        cfg = _helper_cfg() or _remote_cfg()
         is_url_q = bool(re.match(r"^https?://", query.strip(), re.I))
 
         def _playable(items):

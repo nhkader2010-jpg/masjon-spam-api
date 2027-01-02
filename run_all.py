@@ -33,6 +33,7 @@ BOT_SCRIPT = os.path.join(BOT_DIR, "MASJON_bot.py")
 CHAT_LOG = os.path.join(BOT_DIR, "MASJON_chat_log.txt")
 LAG_LOG = os.path.join(BOT_DIR, "MASJON_lag_log.txt")
 MUSIC_LOG = os.path.join(BOT_DIR, "MASJON_music_log.txt")
+HELPER_FILE = os.path.join(BOT_DIR, "MASJON_audio_helper.json")
 
 BOT_ENABLED = str(os.environ.get("BOT_ENABLED", "1")).strip().lower() not in ("0", "false", "no", "off")
 KEEPALIVE_ENABLED = str(os.environ.get("KEEPALIVE_ENABLED", "1")).strip().lower() not in ("0", "false", "no", "off")
@@ -191,6 +192,70 @@ def _tail(path, max_lines=60, max_chars=12000, skip=()):
         return ""
 
 
+def _helper_info():
+    try:
+        d = json.load(open(HELPER_FILE, encoding="utf-8"))
+        age = time.time() - float(d.get("updated_at") or 0)
+        return {"url": d.get("url"), "age_s": round(age, 1), "fresh": age < 600}
+    except Exception:
+        return {"url": None, "age_s": None, "fresh": False}
+
+
+async def _h_audio_helper(request):
+    try:
+        data = await request.json()
+    except Exception:
+        return web.json_response({"ok": False, "error": "bad json"}, status=400)
+    url = str(data.get("url") or "").strip().rstrip("/")
+    key = str(data.get("key") or "").strip()
+    if not (url.startswith("https://") or url.startswith("http://")) or len(key) < 8:
+        return web.json_response({"ok": False, "error": "bad payload"}, status=400)
+    payload = {"url": url, "key": key, "updated_at": time.time()}
+    tmp = HELPER_FILE + ".tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(payload, f)
+        os.replace(tmp, HELPER_FILE)
+    except Exception as e:
+        return web.json_response({"ok": False, "error": f"write failed: {e}"}, status=500)
+    _log(f"audio helper registered: {url}")
+    return web.json_response({"ok": True, "url": url})
+
+
+async def _h_audiofetch(request):
+    import aiohttp
+    url = (request.query.get("url") or "").strip()
+    title = (request.query.get("title") or "").strip()
+    server = (request.query.get("server") or "helper").strip()
+    if server == "helper":
+        try:
+            d = json.load(open(HELPER_FILE, encoding="utf-8"))
+            base, key = str(d.get("url") or ""), str(d.get("key") or "")
+        except Exception as e:
+            return web.json_response({"ok": False, "error": f"no helper file: {e}"}, status=400)
+    else:
+        base = os.environ.get("MASJON_YT_API_URL", "").strip().rstrip("/")
+        key = os.environ.get("MASJON_YT_API_KEY", "").strip()
+    t0 = time.time()
+    try:
+        timeout = aiohttp.ClientTimeout(total=150)
+        async with aiohttp.ClientSession(timeout=timeout) as ses:
+            async with ses.get(base + "/audio", params={"url": url, "title": title},
+                               headers={"X-Key": key}) as r:
+                if r.status != 200:
+                    body = (await r.text())[:200]
+                    return web.json_response({"ok": False, "status": r.status,
+                                              "dt": round(time.time() - t0, 1), "body": body})
+                n = 0
+                async for ch in r.content.iter_chunked(65536):
+                    n += len(ch)
+                return web.json_response({"ok": True, "status": 200, "dt": round(time.time() - t0, 1),
+                                          "bytes": n, "ext": r.headers.get("X-Ext")})
+    except Exception as e:
+        return web.json_response({"ok": False, "err": f"{type(e).__name__}: {str(e)[:120]}",
+                                  "dt": round(time.time() - t0, 1)})
+
+
 async def _h_bot_status(request):
     proc = BOT_STATE.get("proc")
     alive = bool(proc is not None and proc.poll() is None)
@@ -209,6 +274,7 @@ async def _h_bot_status(request):
         "keepalive_url": PUBLIC_URL + "/health",
         "keepalive_interval_s": KEEPALIVE_INTERVAL,
         "server_time": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "audio_helper": _helper_info(),
         "chat_log_tail": _tail(CHAT_LOG, 80, 12000, skip=("RX pkt type=",)),
         "lag_log_tail": _tail(LAG_LOG, 25, 4500),
         "music_log_tail": _tail(MUSIC_LOG, 140, 14000, skip=("voice event:",)),
@@ -432,6 +498,8 @@ def main():
     app = spam_api.make_app(cfg)
     app.router.add_get("/api/bot/status", _h_bot_status)
     app.router.add_get("/api/bot/ytdiag", _h_ytdiag)
+    app.router.add_get("/api/bot/audiofetch", _h_audiofetch)
+    app.router.add_post("/api/audio/helper", _h_audio_helper)
 
     threading.Thread(target=_keepalive_loop, name="masjon-keepalive", daemon=True).start()
     if BOT_ENABLED:
