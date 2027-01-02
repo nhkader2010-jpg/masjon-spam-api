@@ -14,6 +14,7 @@ MASJON TCP BOT - نظام الموسيقى / المايك (الصوت)
 """
 
 import asyncio
+import base64
 import glob
 import os
 import random
@@ -316,7 +317,7 @@ def _parse_ogg_opus(data: bytes) -> List[bytes]:
     return pk[2:]
 
 
-async def _ffmpeg_opus(pre_args: List[str], out_args: List[str], bitrate: str = "24k") -> List[bytes]:
+async def _ffmpeg_opus(pre_args: List[str], out_args: List[str], bitrate: str = "22k") -> List[bytes]:
     ff = _ffmpeg_exe()
     if not ff:
         _err("[AUDIO] ffmpeg not found (pip install imageio-ffmpeg)")
@@ -325,7 +326,8 @@ async def _ffmpeg_opus(pre_args: List[str], out_args: List[str], bitrate: str = 
         proc = await asyncio.create_subprocess_exec(
             ff, "-loglevel", "error", *pre_args, "-vn", "-ac", "1", "-ar", "48000", *out_args,
             "-c:a", "libopus", "-application", "voip", "-frame_duration", "20",
-            "-b:a", bitrate, "-cutoff", "8000", "-f", "ogg", "pipe:1",
+            "-b:a", bitrate, "-vbr", "on", "-compression_level", "10", "-cutoff", "8000",
+            "-f", "ogg", "pipe:1",
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
         )
     except FileNotFoundError:
@@ -338,7 +340,7 @@ async def _ffmpeg_opus(pre_args: List[str], out_args: List[str], bitrate: str = 
     return _parse_ogg_opus(data)
 
 
-async def opus_frames_from_file(path: str, bitrate: str = "24k", start: float = 0.0,
+async def opus_frames_from_file(path: str, bitrate: str = "22k", start: float = 0.0,
                                 duration: Optional[float] = None, volume: float = 1.0,
                                 fade_in: float = 0.0) -> List[bytes]:
     if not path or not os.path.exists(path):
@@ -424,12 +426,13 @@ def _remote_title_variants(title: str, extra_titles=None) -> List[str]:
 # ── مطابقة عنوان النتيجة مع طلب المستخدم (باش نختارو الأغنية الصحيحة ماشي أول نتيجة على العميان) ──
 _AR_DIACRITICS_RE = re.compile(r"[\u0610-\u061A\u064B-\u065F\u0670\u06D6-\u06ED\u0640]")
 _QUERY_STOPWORDS = {
-    "اغنيه", "اغنية", "اغاني", "song", "songs", "official", "audio", "video", "music",
+    "اغنيه", "اغنية", "اغاني", "song", "songs", "similar", "official", "audio", "video", "music",
     "lyrics", "lyric", "كلمات", "فيديو", "كليب", "clip", "hd", "4k", "8k", "جديد", "جديده",
     "by", "ft", "feat", "featuring", "the", "a", "an", "and", "of", "in", "on", "from",
     "مع", "من", "في", "علي", "الى", "يا", "و",
     "يوتيوب", "youtube", "mp3", "تحميل", "download", "تشغيل", "شغل", "play", "رسمي",
-    "حصري", "exclusive", "نسخه", "version",
+    "حصري", "exclusive", "نسخه", "version", "للفنان", "للفنانة", "الفنان", "الفنانة",
+    "artist", "artiste",
 }
 _BAD_VARIANT_WORDS = (
     "remix", "ريمكس", "cover", "slowed", "reverb", "nightcore", "karaoke", "instrumental",
@@ -446,31 +449,86 @@ def _norm_match_text(s: str) -> str:
     s = _AR_DIACRITICS_RE.sub("", s)
     s = (s.replace("أ", "ا").replace("إ", "ا").replace("آ", "ا").replace("ٱ", "ا")
           .replace("ى", "ي").replace("ئ", "ي").replace("ؤ", "و").replace("ة", "ه").replace("ۀ", "ه"))
+    s = re.sub(r"[^a-z0-9\u0600-\u06FF]+", " ", s)
     return re.sub(r"\s+", " ", s).strip()
 
 
-def _track_tokens(s: str) -> set:
-    out = set()
-    for tok in re.findall(r"[a-z0-9\u0600-\u06FF]+", _norm_match_text(s)):
-        if len(tok) < 2 or tok in _QUERY_STOPWORDS:
+def _token_variants(tok: str) -> set:
+    """صيغ الكلمة العربية: نحيّدو "ال" و"و" و"ل" البادئة باش الخميس=خميس و والعراسة=ولعراسة."""
+    vs = {tok}
+
+    def add(x):
+        if x and len(x) >= 2 and x not in _QUERY_STOPWORDS:
+            vs.add(x)
+
+    t = tok
+    if t.startswith("و") and len(t) >= 4:
+        t2 = t[1:]
+        add(t2)
+        if t2.startswith("ال") and len(t2) >= 5:
+            add(t2[2:])
+        elif t2.startswith("ل") and len(t2) >= 4:
+            add(t2[1:])
+    if t.startswith("ال") and len(t) >= 5:
+        add(t[2:])
+    if t.startswith("ل") and not t.startswith("ال") and len(t) >= 5:
+        add(t[1:])
+    return vs
+
+
+def _track_token_list(s: str) -> List[str]:
+    out, seen = [], set()
+    for tok in _norm_match_text(s).split():
+        if len(tok) < 2 and not tok.isdigit():
             continue
-        out.add(tok)
+        if tok in _QUERY_STOPWORDS:
+            continue
+        if tok not in seen:
+            seen.add(tok)
+            out.append(tok)
     return out
+
+
+def _track_tokens(s: str) -> set:
+    return set(_track_token_list(s))
+
+
+def _variants_hit(a_vars: set, b_vars: set) -> bool:
+    if a_vars & b_vars:
+        return True
+    for a in a_vars:
+        for b in b_vars:
+            if len(a) >= 4 and len(b) >= 4 and (a in b or b in a):
+                return True
+    return False
+
+
+def _match_info(query: str, title: str) -> Dict:
+    q_toks = _track_token_list(query)
+    t_toks = _track_token_list(title)
+    if not q_toks or not t_toks:
+        return {"q_cov": 0.0, "hits": 0, "last_hit": False, "q_count": len(q_toks)}
+    qv = [_token_variants(t) for t in q_toks]
+    tv = [_token_variants(t) for t in t_toks]
+    hits, last_hit = 0, False
+    for i, vars_ in enumerate(qv):
+        if any(_variants_hit(vars_, other) for other in tv):
+            hits += 1
+            if i == len(qv) - 1:
+                last_hit = True
+    return {"q_cov": hits / len(qv), "hits": hits, "last_hit": last_hit, "q_count": len(qv)}
 
 
 def _track_match_score(query: str, title: str) -> float:
     """نسبة كلمات الأغنية (المهمة) اللي كاينة في العنوان — 0.0 حتى 1.0."""
-    q = _track_tokens(query)
-    if not q:
-        return 0.0
-    t = _track_tokens(title)
-    if not t:
-        return 0.0
-    hit = 0
-    for tok in q:
-        if any(tok == tt or tok in tt or (len(tt) >= 3 and tt in tok) for tt in t):
-            hit += 1
-    return hit / len(q)
+    return float(_match_info(query, title)["q_cov"])
+
+
+def _is_relevant_result(query: str, title: str) -> bool:
+    info = _match_info(query, title)
+    if info["q_cov"] >= 0.999:
+        return True
+    return bool(info["q_cov"] >= 0.66 and info["last_hit"] and info["hits"] >= 2)
 
 
 def _rank_results(query: str, results: List[Dict]) -> List[Dict]:
@@ -483,52 +541,57 @@ def _rank_results(query: str, results: List[Dict]) -> List[Dict]:
     for idx, r in enumerate(results):
         title = str(r.get("title") or "")
         nt = _norm_match_text(title)
-        score = _track_match_score(query, title)
+        info = _match_info(query, title)
+        score = info["q_cov"] * 0.70 + (0.15 if info["hits"] else 0.0) + (0.15 if info["last_hit"] else 0.0)
         if nq and (nq in nt or nt in nq):
-            score += 0.5
+            score += 0.20
         if not q_is_variant:
             if any(w in nt for w in _BAD_VARIANT_WORDS):
-                score -= 0.45
-            if "live" in nt or "حفله" in nt or "حفلة" in nt:
-                score -= 0.15
+                score -= 0.20
+            if "live" in nt or "لايف" in nt or "حفله" in nt or "حفلة" in nt:
+                score -= 0.08
         if r.get("live"):
-            score -= 0.5
+            score -= 0.50
         scored.append((score, -idx, r))
     scored.sort(key=lambda x: (x[0], x[1]), reverse=True)
     return [r for _, _, r in scored]
 
 
 def _select_best_results(query: str, results: List[Dict]) -> List[Dict]:
-    """النتائج اللي فيها كل كلمات الطلب المهمة (باش ما نشغّلوش أغنية أخرى لنفس الفنان)."""
+    """النتائج المطابقة فعلاً للطلب (تسامح مع "ال" و"و" واللصق، وترفض أغنية أخرى)."""
     ranked = _rank_results(query, results)
     return [r for r in ranked
-            if _track_match_score(query, str(r.get("title") or "")) >= 0.999]
+            if _is_relevant_result(query, str(r.get("title") or ""))]
 
 
 def _song_query_alt(query: str) -> List[str]:
     """صيغ بحث بديلة خفيفة إذا البحث الأول ما جابش الأغنية الصحيحة."""
-    q = re.sub(r"\s+", " ", str(query or "").strip())
+    q = re.sub(r"[_\s]+", " ", str(query or "").strip())
     alts: List[str] = []
     if not q:
         return alts
     # نحيّدو الكلمات الزايدة (أغنية/رسمي/...) باش البحث يركّز على اسم الأغنية والفنان
-    noise = {"اغنيه", "اغنية", "اغاني", "song", "official", "audio", "video", "music",
+    noise = {"اغنيه", "اغنية", "اغاني", "song", "songs", "official", "audio", "video", "music",
              "lyrics", "lyric", "كلمات", "فيديو", "كليب", "clip", "يوتيوب", "youtube", "mp3",
-             "تحميل", "download", "تشغيل", "شغل", "play", "رسمي", "حصري", "exclusive", "جديد", "جديده"}
+             "تحميل", "download", "تشغيل", "شغل", "play", "رسمي", "حصري", "exclusive", "جديد",
+             "جديده", "للفنان", "للفنانة", "الفنان", "الفنانة", "artist"}
     words = [w for w in q.split(" ") if w and _norm_match_text(w) not in noise]
     cleaned = " ".join(words).strip()
     if cleaned and _norm_match_text(cleaned) != _norm_match_text(q):
         alts.append(cleaned)
     # إذا كتب المستخدم "الفنان - الأغنية" أو العكس، نجربو الجزئين
-    if " - " in cleaned:
-        parts = [p.strip() for p in cleaned.split(" - ") if p.strip()]
-        if len(parts) == 2:
-            alts.append(f"{parts[1]} {parts[0]}")
+    for sep in (" - ", " – ", " — ", " | "):
+        if sep in cleaned:
+            parts = [p.strip() for p in cleaned.split(sep) if p.strip()]
+            if len(parts) == 2:
+                alts.append(f"{parts[1]} {parts[0]}")
+                alts.append(parts[1])
+                break
     out = []
     for a in alts:
         if a and a not in out and _norm_match_text(a) != _norm_match_text(q):
             out.append(a)
-    return out[:2]
+    return out[:3]
 
 
 async def _probe_audio_duration(path: str) -> Optional[float]:
@@ -1586,6 +1649,8 @@ class MusicPlayer:
                     await asyncio.sleep(1)
                     continue
                 if active and not await self._ensure_file():
+                    if self.mode == "off" and not self.overlay:
+                        break
                     fails += 1
                     await asyncio.sleep(min(5 * fails, 30))
                     continue
@@ -1601,9 +1666,9 @@ class MusicPlayer:
                     self._start_prefetch()
                 gen, start = self._gen, self.pos
                 vol = self.volume / 100.0
-                filters = f"volume={vol:.3f}"
+                filters = f"volume={vol:.3f},alimiter=limit=0.95:level=false"
                 if self._fade_in:
-                    filters += f",afade=t=in:st=0:d={FADE_SECONDS}"
+                    filters = f"volume={vol:.3f},afade=t=in:st=0:d={FADE_SECONDS},alimiter=limit=0.95:level=false"
                     self._fade_in = False
                 ended, sent = await self._stream(
                     self._track_input(start),
@@ -1655,17 +1720,18 @@ class MusicPlayer:
             return False, 0
         proc = await asyncio.create_subprocess_exec(
             _ffmpeg_exe(), "-loglevel", "error", "-nostdin", *in_args, "-vn", *out_args,
-            # نفس بروفيل الصوت تاع Free Fire: Opus SILK WB (TOC 0x48) 16kHz/20ms.
-            # قبل كان "-application audio" (Hybrid/CELT 0x78) -> اللاعبين يسمعو صمت
-            # ولا ما يفكّوش الترميز. "-application voip -cutoff 8000" يرجع SILK WB 0x48.
+            # بروفيل الصوت تاع Free Fire: Opus SILK WB (TOC 0x48) 20ms.
+            # مهم: libopus مع 24k+ على الموسيقى يتحول لـ CELT-WB (0xb8) واللعبة ما تفكّوش
+            # مزيان -> ضجيج. 22k VBR مع voip يبقى 100% SILK-WB 0x48.
             "-ac", "1", "-ar", "48000", "-c:a", "libopus", "-application", "voip",
-            "-frame_duration", "20", "-b:a", "32k", "-cutoff", "8000",
-            "-page_duration", "20000", "-f", "ogg", "pipe:1",
+            "-frame_duration", "20", "-b:a", "22k", "-vbr", "on", "-compression_level", "10",
+            "-cutoff", "8000", "-page_duration", "20000", "-f", "ogg", "pipe:1",
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
         if not keep:
             udp.queue.clear()
         buffered = len(udp.queue)
-        base, sent, packets, part = udp.popped + buffered, 0, 0, b""
+        base, sent, packets, part, non_silk = udp.popped + buffered, 0, 0, b"", 0
+        silence_frame = next((f for f in (udp.silence or []) if f and (f[0] & 0xF8) == 0x48), UDP_SILENCE)
         start = self.pos
         saved = time.monotonic()
 
@@ -1695,7 +1761,12 @@ class MusicPlayer:
                     if size < 255:
                         packets += 1
                         if packets > 2 and alive():
-                            udp.queue.append(part)
+                            # حماية إضافية: أي إطار ماشي SILK-WB (0x48) نبدلوه بصمت نظيف
+                            if part and (part[0] & 0xF8) == 0x48:
+                                udp.queue.append(part)
+                            else:
+                                non_silk += 1
+                                udp.queue.append(silence_frame)
                             sent += 1
                         part = b""
                 while alive() and len(udp.queue) > 50:
@@ -1705,6 +1776,8 @@ class MusicPlayer:
             while alive() and udp.queue:
                 mark()
                 await asyncio.sleep(0.1)
+            if non_silk:
+                _err(f"[AUDIO] replaced {non_silk} non-SILK frames")
             return alive(), sent
         finally:
             if proc.returncode is None:
@@ -1744,7 +1817,7 @@ class MusicPlayer:
                 vol = self.volume / 100.0
                 ok, _ = await self._stream(
                     ["-ss", f"{self.pos:.2f}", "-i", self.track_path],
-                    ["-af", f"volume={vol:.3f},afade=t=out:st=0:d={FADE_SECONDS}", "-t", str(FADE_SECONDS)],
+                    ["-af", f"volume={vol:.3f},afade=t=out:st=0:d={FADE_SECONDS},alimiter=limit=0.95:level=false", "-t", str(FADE_SECONDS)],
                     gen, track=False, keep=True)
                 if not ok:
                     self.pos -= buffered
@@ -1752,16 +1825,16 @@ class MusicPlayer:
                 self.pos += FADE_SECONDS
                 self._fade_in = True
                 self._save_state()
-            ended, _ = await self._stream(["-i", path], [], gen)
+            ended, _ = await self._stream(["-i", path], ["-af", "alimiter=limit=0.95:level=false"], gen)
         elif self.mode != "off" and not self.paused and (self.track_path or self.stream_url) and dur:
             vol = self.volume / 100.0 * DUCK_LEVEL
-            graph = (f"[0:a]volume={vol:.3f}[m];[1:a]aformat=channel_layouts=mono[v];"
-                     f"[m][v]amix=inputs=2:dropout_transition=0,volume=2")
+            graph = (f"[0:a]volume={vol:.3f}[m];[1:a]aformat=channel_layouts=mono,volume=0.95[v];"
+                     f"[m][v]amix=inputs=2:normalize=0:dropout_transition=0,alimiter=limit=0.95:level=false")
             ended, _ = await self._stream(
                 self._track_input(self.pos) + ["-i", path],
                 ["-filter_complex", graph, "-t", f"{dur:.2f}"], gen, track=True)
         else:
-            ended, _ = await self._stream(["-i", path], [], gen)
+            ended, _ = await self._stream(["-i", path], ["-af", "alimiter=limit=0.95:level=false"], gen)
         if ended:
             self.overlay = None
             if temp:
@@ -1783,6 +1856,11 @@ class MusicPlayer:
             if not self.queue_next:
                 await self._fill_queue()
             if not self.queue_next or token != self._play_token:
+                if (self.mode == "radio" and not self.current and not self.queue_next
+                        and token == self._play_token):
+                    _log("[AUTO] no relevant next track - stopping radio")
+                    self.mode = "off"
+                    self._save_state()
                 return False
             self.current = self.queue_next.pop(0)
             self.history = (self.history + [self.current["id"]])[-60:]
@@ -1835,15 +1913,55 @@ class MusicPlayer:
 
         self._prefetch = self._spawn(job())
 
+    def _related_results(self, seed_query: str, title: str, results: List[Dict]) -> List[Dict]:
+        """نقبلو غير النتائج اللي عندها علاقة حقيقية بالأغنية/الفنان (باش ما نلعبوش أغاني غريبة)."""
+        base = _clean_remote_title(str(seed_query or ""), 60) or _clean_remote_title(str(title or ""), 60)
+        # radio: ما نربطوش الأغاني غير بكلمات قصيرة/عامة (علي، شيخ، شاب...) باش ما نلعبوش أغاني غريبة
+        generic = {"live", "لايف", "حفل", "حفله", "حفلة", "ريمكس", "remix", "ثنائي", "رائع"}
+        refs = []
+        for x in (seed_query, title):
+            for tok in _track_token_list(str(x or "")):
+                for v in _token_variants(tok):
+                    if len(v) < 4 or v.isdigit() or v in generic or v in _BAD_VARIANT_WORDS:
+                        continue
+                    if v not in refs:
+                        refs.append(v)
+        out = []
+        for r in results:
+            if r.get("live"):
+                continue
+            rt = str(r.get("title") or "")
+            if base and _is_relevant_result(base, rt):
+                out.append(r)
+                continue
+            tv = [_token_variants(t) for t in _track_token_list(rt)]
+            if refs and any(_variants_hit({qv}, x) for qv in refs for x in tv):
+                out.append(r)
+        return _rank_results(base, out) if base else out
+
     async def _fill_queue(self):
         if not self.history:
             return
         seed = self.history[-1]
-        # مع السيرفر البديل (Render محجوب من يوتيوب) نتخطاو youtubei mix ونستعمل البحث عبر السيرفر مباشرة
-        found = [] if (_remote_cfg() or str(seed).startswith("sc")) else await _youtube_mix(seed)
+        # مع السيرفر البديل/الهيلبر (Render محجوب من يوتيوب) نتخطاو youtubei mix ونستعمل البحث عبر السيرفر مباشرة
+        found = [] if (_remote_cfg() or _helper_cfg() or str(seed).startswith("sc")) else await _youtube_mix(seed)
+        title = _clean_remote_title((self.current or {}).get("title") or "", 60)
+        seed_text = _clean_remote_title(str(self.seed_title or ""), 60)
+        if found:
+            # حتى نتائج youtube mix نفلتروهم باش ما يتسربوش أغاني غريبة للـ radio
+            found = self._related_results(seed_text or title, title, found)
         if not found:
-            title = _clean_track_title((self.current or {}).get("title") or self.seed_title, 60)
-            found = [r for r in await self.search_youtube(f"{title} similar songs") if not r["live"]]
+            queries = []
+            for base in (seed_text, title[:40]):
+                if base:
+                    q = re.sub(r"[_\s]+", " ", f"{base} similar songs").strip()
+                    if q not in queries:
+                        queries.append(q)
+            for q in queries[:2]:
+                res = [r for r in await self.search_youtube(q) if not r["live"]]
+                found = self._related_results(seed_text or title, title, res)
+                if found:
+                    break
         fresh = [r for r in found if r["id"] not in self.history
                  and (r["duration"] is None or 60 <= r["duration"] <= 600)]
         if not fresh and len(self.history) > 1:
@@ -1922,7 +2040,7 @@ class MusicPlayer:
     async def _remote_search(self, query: str, cfg: Dict) -> List[Dict]:
         import aiohttp
         try:
-            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15)) as ses:
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=35)) as ses:
                 async with ses.get(cfg["url"] + "/search", params={"q": query.strip()},
                                    headers={"X-Key": cfg["key"]}) as r:
                     if r.status != 200:
@@ -1961,7 +2079,8 @@ class MusicPlayer:
 
     async def _remote_fetch_variant(self, cfg: Dict, url: str, vt: str,
                                     expected_duration=None, on_progress=None,
-                                    timeout_total: Optional[float] = None) -> Optional[str]:
+                                    timeout_total: Optional[float] = None,
+                                    allow_search: bool = True) -> Optional[str]:
         """تحميل نسخة وحدة من السيرفر البديل + التحقق من مدتها (رفض الـpreview/الأغنية الغالطة)."""
         import aiohttp
         timeout = aiohttp.ClientTimeout(total=timeout_total or (DOWNLOAD_TIMEOUT_SECONDS + 120))
@@ -1969,7 +2088,7 @@ class MusicPlayer:
         tmp_dir = tempfile.mkdtemp(prefix="MASJON_music_")
         got = 0
         try:
-            params = {"url": url, "title": vt}
+            params = {"url": url, "title": vt, "fallback": "1" if allow_search else "0"}
             if expected_duration:
                 try:
                     params["dur"] = str(int(float(expected_duration)))
@@ -1986,6 +2105,19 @@ class MusicPlayer:
                     ext = re.sub(r"[^a-z0-9]", "", (r.headers.get("X-Ext") or "m4a").lower()) or "m4a"
                     total = int(r.headers.get("Content-Length") or 0)
                     path = os.path.join(tmp_dir, f"track.{ext}")
+                    meta = {}
+                    try:
+                        if r.headers.get("X-Video-Id"):
+                            meta["id"] = str(r.headers.get("X-Video-Id")).strip()
+                        if r.headers.get("X-Duration"):
+                            meta["duration"] = int(float(r.headers.get("X-Duration")))
+                        for hk, mk in (("X-Title-B64", "title"), ("X-Url-B64", "url")):
+                            raw_h = r.headers.get(hk) or ""
+                            if raw_h:
+                                pad = "=" * (-len(raw_h) % 4)
+                                meta[mk] = base64.urlsafe_b64decode(raw_h + pad).decode("utf-8", "replace")
+                    except Exception:
+                        meta = {}
                     last_pct = -1
                     with open(path, "wb") as f:
                         async for chunk in r.content.iter_chunked(65536):
@@ -2005,6 +2137,11 @@ class MusicPlayer:
                 shutil.rmtree(tmp_dir, ignore_errors=True)
                 return None
             self._last_download_duration = dur
+            if meta.get("id") and meta.get("title"):
+                if not meta.get("duration") and dur:
+                    meta["duration"] = int(dur)
+                self._last_download_meta = meta
+                _log(f"[YT SERVER] audio meta ({label}) id={meta['id']!r} title={str(meta['title'])[:60]!r} dur={meta.get('duration')}")
             _log(f"[YT SERVER] audio OK ({label}) title={vt!r} size={got} dur={dur}")
             return path
         except asyncio.CancelledError:
@@ -2016,7 +2153,8 @@ class MusicPlayer:
             return None
 
     async def _remote_download_server(self, cfg: Dict, url: str, title: str, on_progress=None,
-                                      extra_titles=None, expected_duration=None) -> Optional[str]:
+                                      extra_titles=None, expected_duration=None,
+                                      allow_search: bool = True) -> Optional[str]:
         variants = _remote_title_variants(title, extra_titles) or [""]
         is_helper = bool(cfg.get("helper"))
         if is_helper:
@@ -2026,7 +2164,8 @@ class MusicPlayer:
         for vt in variants:
             path = await self._remote_fetch_variant(
                 cfg, url, vt, expected_duration, on_progress,
-                timeout_total=(150 if is_helper else None))
+                timeout_total=(150 if is_helper else None),
+                allow_search=allow_search)
             if path:
                 return path
             last_info = f"title={vt!r}"
@@ -2035,8 +2174,10 @@ class MusicPlayer:
         return None
 
     async def _remote_download(self, cfg: Dict, url: str, title: str, on_progress=None,
-                               extra_titles=None, expected_duration=None) -> Optional[str]:
+                               extra_titles=None, expected_duration=None,
+                               allow_search: bool = True) -> Optional[str]:
         self._last_download_duration = None
+        self._last_download_meta = None
         servers: List[Dict] = []
         helper = _helper_cfg()
         if helper:
@@ -2048,7 +2189,8 @@ class MusicPlayer:
         for srv in servers:
             path = await self._remote_download_server(srv, url, title, on_progress,
                                                       extra_titles=extra_titles,
-                                                      expected_duration=expected_duration)
+                                                      expected_duration=expected_duration,
+                                                      allow_search=allow_search)
             if path:
                 return path
         return None
@@ -2224,7 +2366,7 @@ class MusicPlayer:
             yt_target = url
         elif title:
             res = await self._local_search_youtube(title)
-            res = _select_best_results(title, res) or _rank_results(title, res)
+            res = _select_best_results(title, res)
             cand = next((r for r in res if not r.get("live")
                          and (r.get("duration") is None or r["duration"] <= MAX_TRACK_SECONDS)), None)
             if cand:
@@ -2588,7 +2730,7 @@ class MusicPlayer:
                     candidates.append({"id": m.group(1), "title": None, "duration": None})
             else:
                 results = await self._local_search_youtube(q)
-                results = _select_best_results(q, results) or _rank_results(q, results)
+                results = _select_best_results(q, results)
                 for r in results:
                     if r.get("live"):
                         continue
@@ -2693,6 +2835,21 @@ class MusicPlayer:
                     and len(str(r.get("id") or "")) == 11
                     and (r.get("duration") is None or r["duration"] <= MAX_TRACK_SECONDS)]
 
+        def _apply_meta(base: Dict, meta) -> Dict:
+            if not meta or not meta.get("id"):
+                return base
+            cid = str(meta["id"]).strip()
+            url = str(meta.get("url") or "").strip()
+            if not url:
+                url = f"https://www.youtube.com/watch?v={cid}" if len(cid) == 11 else base.get("url", "")
+            dur = meta.get("duration") or base.get("duration")
+            try:
+                dur = int(dur) if dur else None
+            except Exception:
+                dur = base.get("duration")
+            return {"id": cid, "title": str(meta.get("title") or base.get("title") or "أغنية"),
+                    "url": url, "duration": dur, "live": False}
+
         raw_results = await self.search_youtube(query)
         valid = _playable(raw_results)
         # نختارو غير النتائج اللي فيها اسم الأغنية/الفنان اللي طلبو المستخدم (ماشي أول نتيجة على العميان)
@@ -2712,26 +2869,33 @@ class MusicPlayer:
         first = None
         path = None
         if cfg:
-            # matched: نتائج مؤكدة فيها كلمات الطلب. إذا ماكانتش: نجربو تحميل مباشر بعنوان الطلب ونتحققو من المدة.
-            for cand in matched[:3]:
+            # matched: نتائج مؤكدة فيها كلمات الطلب. نجربوهم واحد واحد، والهيلبر كي يفشل رابط
+            # يعاود يقلب على نفس العنوان في يوتيوب ويجيب أفضل نتيجة قابلة للتحميل.
+            for cand in matched[:5]:
                 if token != self._play_token:
                     return
                 _log(f"[YT SERVER] try matched id={cand.get('id')} title={str(cand.get('title'))[:70]!r}")
-                p = await self._remote_download(cfg, cand["url"], cand["title"],
-                                                expected_duration=cand.get("duration"))
+                p = await self._remote_download(cfg, cand["url"], query,
+                                                expected_duration=cand.get("duration"),
+                                                allow_search=False)
                 if p:
+                    cand = _apply_meta(cand, getattr(self, "_last_download_meta", None))
                     first, path = cand, p
                     break
                 _log(f"[YT SERVER] candidate failed id={cand.get('id')} q={query[:30]!r}")
             if not path and not matched and not is_url_q:
-                fallback_url = (valid[0]["url"] if valid else "https://www.youtube.com/watch?v=AAAAAAAAAAA")
-                _log(f"[YT SERVER] no matching title; direct title try q={query[:60]!r}")
+                # ما نستعملوش أول نتيجة غير مطابقة! نطلبو من الهيلبر يبحث بالعنوان مباشرة
+                # وهو يتحقق من تطابق العنوان قبل ما يرجع أي ملف.
+                fallback_url = "https://www.youtube.com/watch?v=AAAAAAAAAAA"
+                _log(f"[YT SERVER] no matching title; direct title search q={query[:60]!r}")
                 p = await self._remote_download(cfg, fallback_url, query, expected_duration=None)
                 if p:
+                    meta = getattr(self, "_last_download_meta", None)
                     dur = getattr(self, "_last_download_duration", None)
-                    first = {"id": "q" + hashlib.md5(query.encode("utf-8")).hexdigest()[:10],
-                             "title": query.strip(), "url": fallback_url,
-                             "duration": int(dur) if dur else None, "live": False}
+                    base = {"id": "q" + hashlib.md5(query.encode("utf-8")).hexdigest()[:10],
+                            "title": query.strip(), "url": fallback_url,
+                            "duration": int(dur) if dur else None, "live": False}
+                    first = _apply_meta(base, meta)
                     path = p
             if token != self._play_token:
                 if path:
@@ -2770,10 +2934,9 @@ class MusicPlayer:
             self._save_state()
             await reply(_m(TH.err("ما قدرناش نحمّلوا الأغنية من يوتيوب. جرّب مرة أخرى أو اسم أغنية آخر.")))
             return
-        if not first.get("duration"):
-            dur = getattr(self, "_last_download_duration", None)
-            if dur:
-                first["duration"] = int(dur)
+        actual_dur = getattr(self, "_last_download_duration", None)
+        if actual_dur:
+            first["duration"] = int(actual_dur)
         self.current, self.pos, self.history = first, 0.0, [first["id"]]
         self.mode = "radio"
         self.track_path = path
