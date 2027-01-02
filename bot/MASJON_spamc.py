@@ -200,7 +200,7 @@ def _usage_hspam():
         TH.title("سبام الحجز (طلبات الانضمام للسكواد)", "🎯", TH.CYAN),
         TH.item("/hspam <uid> [المدة] [الفاصل]", "طلبات انضمام (حجز) للسكواد (افتراضي 60s / 0.2s)", cmd_color=TH.GOLD),
         TH.item("/hspamstop", "إيقاف سبام الحجز", cmd_color=TH.GOLD),
-        TH.note("الحجز يخدم كي الهدف يكون قائد سكواد (في اللوبي أو داخل مباراة بالسكواد). إلا كان سولو/ماشي قائد → كود 42."),
+        TH.note("الحجز يخدم كي الهدف يكون قائد سكواد (في اللوبي أو داخل مباراة بالسكواد). إلا ما كانش قائد سكواد، يدخل وضع انتظار خفيف حتى يولي قائد."),
         TH.note("مثال: /hspam 123456789 2m 0.2"),
     ])
 
@@ -302,6 +302,11 @@ def _status_text(st):
                 f"جوب الحجز الحالي: {j.get('current_target', '?')} │ مرسل {j.get('sent', 0)}"
                 f" │ مؤكد {j.get('acked', 0)} │ مرفوض {j.get('rejected', 0)}",
                 color=TH.MUTED, mark="•", mark_color=TH.CYAN))
+        if j.get("standby"):
+            lines.append(TH.bullet(
+                f"⚠️ الحجز فـوضع انتظار: الهدف {j.get('current_target', '?')} ماشي قائد سكواد متاح دوك (كود 42). "
+                "الإرسال الكثيف موقوف، وكل بضع ثواني كيتصيفط طلب واحد خفيف — أول ما يولي قائد سكواد فيه بلاصة خاوية يرجع يخدم أوتوماتيك.",
+                color=TH.AMBER, mark="⚠", mark_color=TH.AMBER))
         ec = j.get("error_codes") or j.get("error_codes_total") or {}
         if ec:
             top = sorted(ec.items(), key=lambda kv: -int(kv[1] or 0))[:4]
@@ -322,7 +327,85 @@ def _status_text(st):
     return "\n".join(lines)
 
 
+_join_watch_tasks = {}
+
+
+def _stop_join_watch(target=None):
+    if target is not None:
+        keys = [str(target)]
+    else:
+        keys = list(_join_watch_tasks.keys())
+    for k in keys:
+        t = _join_watch_tasks.pop(k, None)
+        if t is not None and not t.done():
+            t.cancel()
+
+
+async def _watch_join_target(reply, target, duration_s):
+    """مراقبة جوب الحجز بعد بدايته: إلا الهدف ماشي قائد سكواد (وضع الانتظار/كود 42)
+    نعلمو صاحب الأمر، وكي يرجع يخدم نعلموه حتى هو."""
+    target = str(target)
+    try:
+        await asyncio.sleep(2.5)
+        try:
+            dur = float(duration_s or 60)
+        except Exception:
+            dur = 60.0
+        end_at = time.time() + max(10.0, min(dur, 3 * 3600.0)) + 5.0
+        warned = False
+        polls = 0
+        while time.time() < end_at:
+            res = await api_request("GET", "/api/joinspam/jobs", timeout=15)
+            if not res.get("ok"):
+                await asyncio.sleep(3.0)
+                continue
+            job = None
+            for it in (res.get("jobs") or []):
+                if str(it.get("target")) == target and it.get("running"):
+                    job = it
+                    break
+            if job is None:
+                return
+            standby = bool(job.get("standby"))
+            acked = int(job.get("acked") or 0)
+            if standby and not warned:
+                warned = True
+                try:
+                    await reply("\n".join([
+                        TH.title("تنبيه سبام الحجز", "⚠️", TH.AMBER),
+                        TH.warn(f"الحساب {target} ماشي قائد سكواد متاح دوك (كود 42)."),
+                        TH.note("الحجز وقف الإرسال الكثيف ودخل وضع انتظار خفيف باش ما نضيّعوش الحسابات."),
+                        TH.note("أول ما يولي الهدف قائد سكواد فيه بلاصة خاوية، الحجز يرجع يخدم أوتوماتيك."),
+                    ]))
+                except Exception:
+                    pass
+            if warned and not standby:
+                try:
+                    await reply(TH.ok(f"✅ الحجز رجع يخدم على {target} (تأكيدات: {acked})."))
+                except Exception:
+                    pass
+                return
+            if (not warned) and acked > 0:
+                return
+            polls += 1
+            await asyncio.sleep(2.5 if polls < 12 else 5.0)
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        pass
+
+
+def _start_join_watch(reply, target, duration_s):
+    target = str(target)
+    old = _join_watch_tasks.pop(target, None)
+    if old is not None and not old.done():
+        old.cancel()
+    _join_watch_tasks[target] = asyncio.create_task(
+        _watch_join_target(reply, target, duration_s))
+
+
 async def _stop_both(reply):
+    _stop_join_watch()
     r1, r2, r3 = await asyncio.gather(
         api_request("POST", "/api/friend/stop", {}),
         api_request("POST", "/api/invite/stop", {}),
@@ -518,6 +601,8 @@ async def handle_command(text, reply, is_owner=True):
         lines.append(TH.note("الحجز يخدم كي الهدف يكون قائد سكواد (في اللوبي أو داخل مباراة بالسكواد)."))
         lines.append(TH.note("للإيقاف: /spamstop │ الحالة: /spamstatus"))
         await reply("\n".join(lines))
+        if j_ok:
+            _start_join_watch(reply, target, jres.get("duration") or dur)
         return
 
     # ── /fspam ──
@@ -660,12 +745,15 @@ async def handle_command(text, reply, is_owner=True):
         if res.get("already_running"):
             lines.insert(1, TH.warn("كاين سبام حجز خدام من قبل على نفس الهدف."))
         lines.append(TH.note("الحجز يخدم كي الهدف يكون قائد سكواد (في اللوبي أو داخل مباراة بالسكواد)."))
+        lines.append(TH.note("إلا ما كانش قائد سكواد، الحجز يدخل وضع انتظار خفيف حتى يولي قائد — بلا ما تضيع الحسابات."))
         lines.append(TH.note("للإيقاف: /hspamstop ولا /spamstop"))
         await reply("\n".join(lines))
+        _start_join_watch(reply, target, res.get("duration") or dur)
         return
 
     # ── /hspamstop ──
     if cmd == "/hspamstop":
+        _stop_join_watch()
         res = await api_request("POST", "/api/joinspam/stop", {})
         if not res.get("ok"):
             await reply(TH.err(_err_text(res)))

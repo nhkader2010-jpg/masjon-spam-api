@@ -115,6 +115,8 @@ DEFAULT_CONFIG = {
         "sockets": "online",
         "start_stagger": 0.02,
         "connect_timeout": 10.0,
+        "standby_trigger": 8,
+        "standby_probe_interval": 2.5,
     },
 }
 
@@ -236,6 +238,9 @@ def load_config():
         j["sockets"] = os.environ["JOINSPAM_SOCKETS"].strip().lower()
     j["start_stagger"] = _env_float("JOINSPAM_START_STAGGER", float(j.get("start_stagger") or 0.02))
     j["connect_timeout"] = _env_float("JOINSPAM_CONNECT_TIMEOUT", float(j.get("connect_timeout") or 10.0))
+    j["standby_trigger"] = _env_int("JOINSPAM_STANDBY_TRIGGER", int(j.get("standby_trigger") or 8))
+    j["standby_probe_interval"] = _env_float(
+        "JOINSPAM_STANDBY_INTERVAL", float(j.get("standby_probe_interval") or 2.5))
 
     if not cfg.get("api_secret"):
         # no secret configured: create one and save it (dev convenience)
@@ -460,10 +465,14 @@ class SpamService:
             sockets=str(j.get("sockets") or "online"),
             start_stagger=float(j.get("start_stagger") or 0.02),
             connect_timeout=float(j.get("connect_timeout") or 10.0),
+            standby_trigger=int(j.get("standby_trigger") or 8),
+            standby_probe_interval=float(j.get("standby_probe_interval") or 2.5),
         )
         _log(f"join spam engine ready: {len(self.join_spam.accounts)} accounts, "
              f"sockets={self.join_spam.modes}, interval={self.join_spam.interval}s, "
-             f"burst={self.join_spam.burst_limit}, login_parallel={self.join_spam.login_parallel}")
+             f"burst={self.join_spam.burst_limit}, login_parallel={self.join_spam.login_parallel}, "
+             f"standby_trigger={self.join_spam.standby_trigger} "
+             f"standby_probe={self.join_spam.standby_probe_interval}s")
 
     async def start(self):
         global _LOG_FILE

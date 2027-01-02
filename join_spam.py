@@ -348,7 +348,7 @@ class JoinSpamEngine:
                  session_refresh=1800, session_refresh_margin=300,
                  duration=60.0, interval=0.2, burst_limit=20, reconnect_delay=0.15,
                  sockets="online", start_stagger=0.05, connect_timeout=10.0,
-                 login_func=None):
+                 login_func=None, standby_trigger=8, standby_probe_interval=2.5):
         self.accounts = [JoinAccount(a) for a in accounts]
         self.by_uid = {a.cfg_uid: a for a in self.accounts}
         self.log = log or (lambda m: None)
@@ -364,6 +364,11 @@ class JoinSpamEngine:
         self.modes = ["online", "chat"] if sock_mode == "both" else (["chat"] if sock_mode == "chat" else ["online"])
         self.start_stagger = max(0.0, float(start_stagger or 0.0))
         self.connect_timeout = max(2.0, float(connect_timeout or 10.0))
+        # كي الهدف ما يكونش قائد سكواد متاح (كود 42) ندخلو وضع انتظار خفيف:
+        # حساب واحد يصيفط طلب واحد كل standby_probe_interval ثانية، والباقي يوقف،
+        # وأول ما يرجع ACK نرجعو للإرسال الكامل أوتوماتيك.
+        self.standby_trigger = max(3, min(int(standby_trigger or 8), 100))
+        self.standby_probe_interval = max(1.0, min(float(standby_probe_interval or 2.5), 30.0))
         self._login_func = login_func
         self._login_sem = None
         self.logins = {}            # uid -> {"ld": dict, "fetched_at": ts}
@@ -508,8 +513,107 @@ class JoinSpamEngine:
         await self._wait_any([job["_stop"]], seconds)
         return not job["_stop"].is_set()
 
+    # ---- standby: target is not an available squad leader (code 42) ----
+    def _enter_standby(self, job, now=None):
+        if job.get("standby"):
+            return
+        now = now if now is not None else time.time()
+        job["standby"] = True
+        job["standby_since"] = now
+        job["standby_events"] = int(job.get("standby_events") or 0) + 1
+        job["_resume"].clear()
+        job["_standby"].set()
+        self.log(f"join job standby job={job['job_id']} target={job['target']} "
+                 f"code42_streak={job.get('code42_streak', 0)} acked={job['acked']} "
+                 f"-> probe every {self.standby_probe_interval:.1f}s")
+
+    def _leave_standby(self, job, reason="ack"):
+        if not job.get("standby"):
+            return
+        job["standby"] = False
+        job["standby_since"] = None
+        job["standby_resumes"] = int(job.get("standby_resumes") or 0) + 1
+        job["_standby"].clear()
+        job["_resume"].set()
+        self.log(f"join job resumed job={job['job_id']} target={job['target']} "
+                 f"reason={reason} acked={job['acked']}")
+
+    def _mark_ack(self, job, mode, acc):
+        job["acked"] += 1
+        job[f"acked_{mode}"] = int(job.get(f"acked_{mode}") or 0) + 1
+        self._total_acked += 1
+        acc.acked += 1
+        job["code42_streak"] = 0
+        job["last_ack_at"] = time.time()
+        self._leave_standby(job, reason="ack")
+
+    def _mark_reject(self, job, mode, code):
+        job["rejected"] += 1
+        job[f"rejected_{mode}"] = int(job.get(f"rejected_{mode}") or 0) + 1
+        if code is None:
+            job["other_frames"] = int(job.get("other_frames") or 0) + 1
+            return
+        code_s = str(code)
+        # 42 = target is not an available squad leader (solo / not leader / no room)
+        job["error_codes"][code_s] = int(job["error_codes"].get(code_s) or 0) + 1
+        self._error_codes[code_s] += 1
+        if code_s != "42":
+            return
+        now = time.time()
+        job["code42_streak"] = int(job.get("code42_streak") or 0) + 1
+        ref = max(float(job.get("started_at") or 0), float(job.get("last_ack_at") or 0))
+        if (not job.get("standby") and job["code42_streak"] >= self.standby_trigger
+                and now - ref >= 2.0):
+            self._enter_standby(job, now)
+
+    def _next_probe_account(self, job, acc):
+        accs = self.accounts
+        if not accs:
+            return
+        try:
+            i = accs.index(acc)
+        except ValueError:
+            i = -1
+        job["_probe_uid"] = accs[(i + 1) % len(accs)].cfg_uid
+
+    async def _standby_wait(self, job, acc):
+        """Light probe while target is not an available squad leader; returns True
+        once standby is cleared (so the account can go back to full spam)."""
+        while (job.get("standby") and not job["_stop"].is_set()
+               and time.time() < job["ends_at"]):
+            if job.get("_probe_uid") != acc.cfg_uid:
+                # نوقظو الخدم كل ثانيتين باش الدوران بين الحسابات يخدم بلا deadlock
+                remain = max(0.1, job["ends_at"] - time.time())
+                await self._wait_any([job["_stop"], job["_resume"]], min(remain, 2.0))
+                if job["_stop"].is_set():
+                    return False
+                continue
+            wait = float(job.get("_probe_next_at") or 0.0) - time.time()
+            if wait > 0:
+                if not await self._sleep_or_stop(job, min(wait, 5.0)):
+                    return False
+                continue
+            ld, fetched_at = await self._get_login(acc, job=job)
+            if not ld:
+                self._next_probe_account(job, acc)
+                job["_probe_next_at"] = time.time() + self.standby_probe_interval
+                continue
+            ttl = max(60, self.session_refresh - self.session_refresh_margin)
+            deadline = min(job["ends_at"], fetched_at + ttl)
+            try:
+                await self._run_socket_session(job, acc, ld, self.modes[0], deadline, probe=True)
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                self._note_job_error(job, f"probe: {type(e).__name__}: {str(e)[:60]}")
+            if job["_stop"].is_set():
+                return False
+            job["_probe_next_at"] = time.time() + self.standby_probe_interval
+            self._next_probe_account(job, acc)
+        return not job["_stop"].is_set() and time.time() < job["ends_at"]
+
     # ---- one socket connection burst ----
-    async def _run_socket_session(self, job, acc, ld, mode, deadline):
+    async def _run_socket_session(self, job, acc, ld, mode, deadline, probe=False):
         if job["_stop"].is_set() or time.time() >= deadline:
             return "stopped"
         if mode == "chat":
@@ -552,6 +656,7 @@ class JoinSpamEngine:
 
             dead = asyncio.Event()
             boot = asyncio.Event()
+            resp = asyncio.Event()   # أول رد 0x05 على طلب (ACK ولا خطأ) — للـprobe
             stats = {"frames": 0}
 
             async def _reader_loop():
@@ -579,21 +684,12 @@ class JoinSpamEngine:
                             if ft == 0x05:
                                 top = _pb_decode_top(pl)
                                 if top.get(4) == 33:
-                                    job["acked"] += 1
-                                    job[f"acked_{mode}"] = int(job.get(f"acked_{mode}") or 0) + 1
-                                    self._total_acked += 1
-                                    acc.acked += 1
+                                    self._mark_ack(job, mode, acc)
                                 else:
-                                    job["rejected"] += 1
-                                    job[f"rejected_{mode}"] = int(job.get(f"rejected_{mode}") or 0) + 1
-                                    code = top.get(3)
-                                    if code is not None:
-                                        # 0x05 non-ACK frames carrying field 3 = server error
-                                        # (42 = target is not an available squad leader: solo / not leader / no room)
-                                        job["error_codes"][str(code)] = int(job["error_codes"].get(str(code)) or 0) + 1
-                                        self._error_codes[str(code)] += 1
-                                    else:
-                                        job["other_frames"] = int(job.get("other_frames") or 0) + 1
+                                    # 0x05 non-ACK frames carrying field 3 = server error
+                                    # (42 = target is not an available squad leader: solo / not leader / no room)
+                                    self._mark_reject(job, mode, top.get(3))
+                                resp.set()
                             elif ft == 0x0B:
                                 # background/notification frames, not a rejection of our request
                                 job["bg_frames"] = int(job.get("bg_frames") or 0) + 1
@@ -652,8 +748,10 @@ class JoinSpamEngine:
                 badge_order = list(BADGES)
                 random.shuffle(badge_order)
                 sent_here = 0
-                while (sent_here < self.burst_limit and not job["_stop"].is_set()
-                       and not dead.is_set() and time.time() < deadline):
+                limit = 1 if probe else self.burst_limit
+                while (sent_here < limit and not job["_stop"].is_set()
+                       and not dead.is_set() and (probe or not job["_standby"].is_set())
+                       and time.time() < deadline):
                     badge = badge_order[sent_here % len(badge_order)]
                     pkt = build_join_packet(bot_uid, job["target"], ld["key"], ld["iv"],
                                             region=region, name="MASJON", badge=badge)
@@ -667,16 +765,24 @@ class JoinSpamEngine:
                     job[f"sent_{mode}"] = int(job.get(f"sent_{mode}") or 0) + 1
                     acc.sent += 1
                     self._total_sent += 1
-                    if sent_here >= self.burst_limit:
+                    if probe:
+                        # طلب واحد فقط + انتظار الرد (ACK 33 ولا كود 42) قبل تسكير الجلسة
+                        await self._wait_any([resp, dead, job["_stop"]], 1.8)
+                        return "probe"
+                    if sent_here >= limit:
                         break
                     woke = await self._wait_any([job["_stop"], dead], job["interval"])
                     if job["_stop"].is_set():
                         return "stopped"
                     if dead.is_set():
                         return "closed"
+                    if job["_standby"].is_set():
+                        return "standby"
                     if time.time() >= deadline:
                         return "stopped"
-                return "burst_done" if sent_here >= self.burst_limit else "stopped"
+                if (not probe) and job["_standby"].is_set():
+                    return "standby"
+                return "burst_done" if sent_here >= limit else "stopped"
             finally:
                 job["_online_sockets"] = max(0, int(job.get("_online_sockets") or 0) - 1)
                 acc.active_sockets = max(0, acc.active_sockets - 1)
@@ -710,6 +816,10 @@ class JoinSpamEngine:
                 return
         modes = self.modes
         while not job["_stop"].is_set() and time.time() < job["ends_at"]:
+            if job["_standby"].is_set():
+                if not await self._standby_wait(job, acc):
+                    return
+                continue
             ld, fetched_at = await self._get_login(acc, job=job)
             if not ld:
                 if not await self._sleep_or_stop(job, 2.0):
@@ -722,7 +832,7 @@ class JoinSpamEngine:
             async def _mode_loop(mode):
                 first = True
                 while (not job["_stop"].is_set() and not relogin.is_set()
-                       and time.time() < deadline):
+                       and not job["_standby"].is_set() and time.time() < deadline):
                     if not first:
                         job["reconnects"] += 1
                     first = False
@@ -733,6 +843,8 @@ class JoinSpamEngine:
                     except Exception as e:
                         self._note_job_error(job, f"{mode}: {type(e).__name__}: {str(e)[:60]}")
                         reason = "error"
+                    if job["_standby"].is_set():
+                        return
                     if reason == "auth_fail":
                         relogin.set()
                         return
@@ -763,6 +875,8 @@ class JoinSpamEngine:
             elif job["_stop"].is_set() or time.time() >= job["ends_at"]:
                 return
             else:
+                if job["_standby"].is_set():
+                    continue
                 # one socket mode ended early (e.g. missing addr); brief pause and retry
                 if not await self._sleep_or_stop(job, min(1.0, self.reconnect_delay + 0.3)):
                     return
@@ -776,7 +890,8 @@ class JoinSpamEngine:
         return {k: j.get(k) for k in (
             "job_id", "target", "duration", "interval", "running", "accounts",
             "sent", "acked", "frames", "rejected", "error_codes", "bg_frames",
-            "sessions", "reconnects",
+            "sessions", "reconnects", "standby", "standby_since",
+            "standby_events", "standby_resumes", "code42_streak", "last_ack_at",
             "online_sessions", "started_at", "ends_at", "finished_at",
             "last_error", "error")}
 
@@ -806,10 +921,15 @@ class JoinSpamEngine:
             "sent_online": 0, "acked_online": 0, "sent_chat": 0, "acked_chat": 0,
             "rejected_online": 0, "rejected_chat": 0,
             "sessions": 0, "reconnects": 0, "online_sessions": 0,
+            "standby": False, "standby_since": None, "standby_events": 0,
+            "standby_resumes": 0, "code42_streak": 0, "last_ack_at": None,
             "errors": {}, "last_error": None, "error": None,
             "started_at": now, "ends_at": now + dur, "finished_at": None,
             "_stop": asyncio.Event(), "_task": None, "_workers": [],
             "_online_sockets": 0,
+            "_standby": asyncio.Event(), "_resume": asyncio.Event(),
+            "_probe_uid": self.accounts[0].cfg_uid if self.accounts else None,
+            "_probe_next_at": 0.0,
         }
         self.jobs[jid] = job
         self.job_order.append(jid)
@@ -852,12 +972,18 @@ class JoinSpamEngine:
                 except Exception:
                     pass
             job["running"] = False
+            job["standby"] = False
+            job["standby_since"] = None
+            job["_standby"].clear()
+            job["_resume"].set()
             job["finished_at"] = time.time()
             job["online_sessions"] = 0
             self.log(f"join job finished job={job['job_id']} target={job['target']} "
                      f"sent={job['sent']} acked={job['acked']} frames={job['frames']} "
                      f"rejected={job['rejected']} bg={job.get('bg_frames', 0)} "
                      f"err_codes={dict(job.get('error_codes') or {})} sessions={job['sessions']} "
+                     f"standby_events={job.get('standby_events', 0)} "
+                     f"standby_resumes={job.get('standby_resumes', 0)} "
                      f"reconnects={job['reconnects']} elapsed={job['finished_at'] - job['started_at']:.1f}s "
                      f"online={job.get('sent_online', 0)}/{job.get('acked_online', 0)} "
                      f"chat={job.get('sent_chat', 0)}/{job.get('acked_chat', 0)}")
@@ -913,6 +1039,7 @@ class JoinSpamEngine:
             "enabled": True, "total": len(self.accounts),
             "accounts": len(self.accounts), "logins_cached": fresh,
             "active_jobs": len(active), "online_sessions": online,
+            "standby_jobs": sum(1 for j in active if j.get("standby")),
             "errors": dict(sorted(errs.items(), key=lambda kv: -kv[1])[:10]),
         }
 
@@ -929,6 +1056,10 @@ class JoinSpamEngine:
                 "bg_frames": int(j.get("bg_frames") or 0),
                 "last_error": j.get("last_error"),
                 "online_sessions": int(j.get("_online_sockets") or 0),
+                "standby": bool(j.get("standby")),
+                "standby_since": j.get("standby_since"),
+                "standby_events": int(j.get("standby_events") or 0),
+                "standby_resumes": int(j.get("standby_resumes") or 0),
             })
         st["sent_total"] = self._total_sent
         st["acked_total"] = self._total_acked
